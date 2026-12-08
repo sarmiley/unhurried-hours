@@ -6,6 +6,10 @@ An offline Windows reader and player for comics, novels and videos — all under
 
 Unhurried Hours is a Windows desktop app. Point it at the folders where you keep your collection and read comics, read novels and watch videos in one place. Everything stays on your computer: no uploads, no account. The interface is in Traditional Chinese.
 
+### [⬇ Download for Windows](https://github.com/sarmiley/unhurried-hours/releases/latest)
+
+Unzip the whole folder and run `慢讀隨映.exe`. No installation needed.
+
 ![Comic library with a continue-reading row and a wall of covers](docs/hero_en.jpg)
 
 ## Open it right where you left off
@@ -106,4 +110,4 @@ powershell -ExecutionPolicy Bypass -File desktop\build-exe.ps1 -SdkRoot .\sdk -S
 
 ## License
 
-The source code of this project is released under the [MIT License](LICENSE). Third-party components keep their own licenses: [better-design](better-design.LICENSE.txt) (MIT), [motion-director](motion-director.LICENSE.txt) (CC0), [WebView2 SDK](desktop/WebView2-LICENSE.txt), [mpv](engine/mpv-LICENSE.GPL.txt) (GPL; download it yourself, no binaries are included here).
+The source code of this project is released under the [MIT License](LICENSE). Third-party components keep their own licenses: [better-design](better-design.LICENSE.txt) (MIT), [motion-director](motion-director.LICENSE.txt) (CC0), [WebView2 SDK](desktop/WebView2-LICENSE.txt), [mpv](engine/mpv-LICENSE.GPL.txt) (GPL; the repository holds no binaries, the [release download](https://github.com/sarmiley/unhurried-hours/releases/latest) bundles the player core with its source notes).

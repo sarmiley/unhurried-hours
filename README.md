@@ -6,6 +6,10 @@
 
 慢讀隨映是一款 Windows 桌面應用程式。指向你放作品的資料夾，就能在同一個介面裡看漫畫、讀小說、播影片。所有內容都留在你的電腦裡，不上傳，不需要帳號。
 
+### [⬇ 下載 Windows 版](https://github.com/sarmiley/unhurried-hours/releases/latest)
+
+解壓縮整個資料夾，開啟 `慢讀隨映.exe` 就能用，不必安裝。
+
 ![慢讀隨映的漫畫書庫：接著看與封面牆](docs/hero.jpg)
 
 ## 翻開就是上次那一頁
@@ -106,4 +110,4 @@ powershell -ExecutionPolicy Bypass -File desktop\build-exe.ps1 -SdkRoot .\sdk -S
 
 ## 授權
 
-本專案原始碼以 [MIT 授權](LICENSE) 釋出。第三方元件依各自授權：[better-design](better-design.LICENSE.txt)（MIT）、[motion-director](motion-director.LICENSE.txt)（CC0）、[WebView2 SDK](desktop/WebView2-LICENSE.txt)、[mpv](engine/mpv-LICENSE.GPL.txt)（GPL，需自行下載，本倉庫不含執行檔）。
+本專案原始碼以 [MIT 授權](LICENSE) 釋出。第三方元件依各自授權：[better-design](better-design.LICENSE.txt)（MIT）、[motion-director](motion-director.LICENSE.txt)（CC0）、[WebView2 SDK](desktop/WebView2-LICENSE.txt)、[mpv](engine/mpv-LICENSE.GPL.txt)（GPL；本倉庫原始碼不含執行檔，[下載版](https://github.com/sarmiley/unhurried-hours/releases/latest)內附播放核心與來源說明）。
