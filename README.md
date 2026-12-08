@@ -90,3 +90,22 @@
 ## 系統需求
 
 Windows，以及 Microsoft Edge WebView2 Runtime。
+
+## 自行編譯
+
+需要 Windows、Python 3，以及系統內建的 .NET Framework 4 編譯器。
+
+1. 取得 WebView2 SDK：下載 NuGet 套件 [Microsoft.Web.WebView2 1.0.4370.26](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4370.26)，副檔名改成 `.zip` 後解壓縮到任一資料夾（下例為 `.\sdk`）。
+2. 取得 mpv 播放核心：依 [engine/播放核心來源.txt](engine/播放核心來源.txt) 下載，把 `mpv.exe` 與 `d3dcompiler_43.dll` 放進 `engine\`。
+3. 在專案根目錄依序執行：
+
+```powershell
+python build.py
+powershell -ExecutionPolicy Bypass -File desktop\build-exe.ps1 -SdkRoot .\sdk -ScratchRoot .\build -ShareEdition
+```
+
+完成後根目錄會出現 `慢讀隨映.exe`。
+
+## 授權
+
+本專案原始碼以 [MIT 授權](LICENSE) 釋出。第三方元件依各自授權：[better-design](better-design.LICENSE.txt)（MIT）、[motion-director](motion-director.LICENSE.txt)（CC0）、[WebView2 SDK](desktop/WebView2-LICENSE.txt)、[mpv](engine/mpv-LICENSE.GPL.txt)（GPL，需自行下載，本倉庫不含執行檔）。

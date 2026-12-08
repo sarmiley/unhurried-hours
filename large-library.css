@@ -1,0 +1,33 @@
+/* Large collection UX; the visible work area, not the full collection, drives media IO. */
+.scan-status-row{display:flex;align-items:center;gap:var(--s3);margin-bottom:var(--s6)}.scan-status-row:has(#status[hidden]){display:none}.scan-status-row .file-status{margin:0;flex:1}.video-placeholder{justify-content:center;align-items:center;text-align:center;gap:var(--s3)}.video-placeholder>svg{width:32px;height:32px}.video-thumb{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity var(--ui-hover) var(--ui-ease-out)}.video-thumb.ready{opacity:1}.resume-art{position:relative;overflow:hidden}.cover-wrap{display:block}
+.drawer{width:min(var(--drawer-width,440px),calc(100vw - 16px));padding-left:var(--s6);transition:transform var(--ui-state) var(--ui-ease-out),opacity var(--ui-state) var(--ui-ease-out),visibility 0s var(--ui-state)}.drawer.open{transition:transform var(--ui-state) var(--ui-ease-out),opacity var(--ui-state) var(--ui-ease-out),visibility 0s}.drawer-resize{position:absolute;left:0;top:0;bottom:0;width:12px;cursor:col-resize;touch-action:none}.drawer-resize:hover,.drawer-resize:focus-visible{background:var(--line);outline:1px solid var(--focus)}.folder-root{color:var(--secondary);font-size:12px;overflow-wrap:anywhere;margin-bottom:var(--s3)}#folderSearch,#folderScope{width:100%;margin-bottom:var(--s3)}.folder-toolbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--s3);color:var(--secondary)}.folder-item{width:100%;gap:var(--s3);align-items:flex-start;padding:var(--s3);margin-bottom:var(--s2)}.folder-item>span{flex:1;min-width:0}.folder-item strong{font-size:14px;font-weight:500;display:block;overflow-wrap:anywhere;white-space:normal}.folder-item small{display:block;font-size:12px;color:var(--secondary);overflow-wrap:anywhere;margin:var(--s1) 0 0}.folder-item em{font-size:12px;font-style:normal;color:var(--secondary);flex-shrink:0}.drawer-head{margin-bottom:var(--s3)}
+.single .stage{display:block}.page-frame{display:flex;align-items:center;justify-content:center;min-width:100%;min-height:100%}.single .page{max-width:none;max-height:none;flex-shrink:0;margin:0}.page-block-edge{display:flex;justify-content:center;padding:var(--s4)}.page-block-edge button{background:var(--surface)}
+@media(max-width:768px){.scan-status-row{align-items:stretch;flex-direction:column}.scan-status-row>button{align-self:flex-start}.drawer{max-width:calc(100vw - 16px)}.folder-item strong{font-size:14px}}
+
+.shelf-paging{display:flex;align-items:center;justify-content:center;gap:var(--s4);margin:var(--s7) 0}
+
+/* Folder navigation reaches the viewport floor; only the list scrolls. */
+.drawer{bottom:0;display:flex;flex-direction:column;overflow:hidden;border-bottom:0;border-radius:var(--panel) 0 0 0;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+.drawer>*{flex-shrink:0}.drawer #folderList{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;margin-right:-8px;padding-right:8px}
+.drawer-head{gap:12px}.drawer-head h2{margin-right:auto}.drawer-head #drawerSide{width:auto;min-width:88px;margin:0}
+.drawer .folder-item{align-items:center;white-space:nowrap;min-height:64px}.drawer .folder-item strong,.drawer .folder-item small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
+.drawer .folder-item em{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:48px;padding:3px 8px;border:1px solid var(--line);border-radius:7px;background:var(--elevated);color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}.drawer .folder-item em span{font-size:11px;color:var(--secondary)}
+.folder-root{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
+.drawer.drawer-left{left:0;right:auto;border-radius:0 var(--panel) 0 0;transform:translateX(-105%)}.drawer.drawer-left.open{transform:translateX(0)}.drawer.drawer-left .drawer-resize{left:auto;right:0}
+.drawer-resize::after{content:'';position:absolute;top:45%;left:4px;width:3px;height:40px;border-radius:3px;background:var(--line)}
+
+.volume-control{display:flex;align-items:center;gap:6px;flex-shrink:0}.volume-control input[type=range]{width:100px;min-width:60px;accent-color:var(--accent)}.volume-control output{width:42px;text-align:right;font-size:12px;color:var(--secondary);font-variant-numeric:tabular-nums}.volume-control .speaker-icon{width:22px;height:22px;fill:none}
+@media(max-width:768px){.volume-control input[type=range]{width:80px}.volume-control{margin-left:auto}}
+
+#mediaActions{width:min(560px,calc(100% - 32px))}.operation-path{overflow-wrap:anywhere;font-size:12px;color:var(--secondary);margin:12px 0}.media-action-buttons{display:flex;flex-wrap:wrap;gap:12px;margin-top:20px}button.danger{color:#ffc1b9;background:#562c2a;border:1px solid #8c4c47}#mediaActionStatus{margin-top:12px;color:var(--focus)}#mediaActionName{font-size:18px;overflow-wrap:anywhere;display:block}
+
+.book-entry{position:relative;min-width:0}.book-entry>.book{width:100%}.book-entry>.favorite-toggle{position:absolute;top:8px;right:8px;z-index:2;background:#17171be8;border:1px solid #ffffff35;border-radius:10px}.favorite-toggle{color:var(--secondary)}.favorite-toggle[aria-pressed=true]{color:#f4cb6a;background:#30291e}.favorite-toggle[aria-pressed=true] .i{fill:currentColor}.favorite-toggle:hover{color:#f4cb6a}.book-meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%}.shelf-paging{display:none}
+
+.book-entry>.favorite-toggle[aria-pressed=true],#favoriteCurrent[aria-pressed=true]{color:#f4cb6a;background:#30291e}
+
+.reader-size-control{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}.dock .reader-size-control input{width:84px;min-height:36px;text-align:center;padding:4px 6px;font-variant-numeric:tabular-nums}.reader-size-control>span{min-width:18px;font-size:12px;color:var(--secondary)}
+@media(max-width:768px){.dock .reader-size-control input{width:70px}}
+
+.shelf-sort{display:flex;align-items:center;gap:8px;color:var(--secondary);font-size:12px}.shelf-sort select{min-height:36px;max-width:160px}.shelf-tools{row-gap:8px}
+.book-entry,.drawer .folder-item{contain:layout style}
+@media(hover:hover) and (pointer:fine){.book.ui-press--surface:hover:not(:disabled){filter:none}}

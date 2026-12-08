@@ -90,3 +90,22 @@ Four backgrounds, three typefaces. Adjust font size, line height and page width 
 ## Requirements
 
 Windows with the Microsoft Edge WebView2 Runtime.
+
+## Build from source
+
+You need Windows, Python 3 and the .NET Framework 4 compiler that ships with Windows.
+
+1. Get the WebView2 SDK: download the NuGet package [Microsoft.Web.WebView2 1.0.4370.26](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4370.26), rename it to `.zip` and extract it anywhere (`.\sdk` below).
+2. Get the mpv playback core: follow [engine/播放核心來源.txt](engine/播放核心來源.txt) and put `mpv.exe` and `d3dcompiler_43.dll` into `engine\`.
+3. From the project root, run:
+
+```powershell
+python build.py
+powershell -ExecutionPolicy Bypass -File desktop\build-exe.ps1 -SdkRoot .\sdk -ScratchRoot .\build -ShareEdition
+```
+
+`慢讀隨映.exe` appears in the project root.
+
+## License
+
+The source code of this project is released under the [MIT License](LICENSE). Third-party components keep their own licenses: [better-design](better-design.LICENSE.txt) (MIT), [motion-director](motion-director.LICENSE.txt) (CC0), [WebView2 SDK](desktop/WebView2-LICENSE.txt), [mpv](engine/mpv-LICENSE.GPL.txt) (GPL; download it yourself, no binaries are included here).

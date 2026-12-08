@@ -1,0 +1,13 @@
+播放器資料/
+分享包/
+index.html
+*.exe
+*.dll
+*.zip
+desktop/*.local.json
+sdk/
+build/
+__pycache__/
+*.py[cod]
+Thumbs.db
+.DS_Store

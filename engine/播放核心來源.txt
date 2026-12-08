@@ -1,0 +1,10 @@
+mpv 播放核心
+版本：v0.42.0-38-gbcde6b93c（2026-11-11 Windows x86_64 build）
+官方安裝頁：https://mpv.io/installation/
+本套件採用官方安裝頁列出的 shinchiro 第三方 Windows build。
+來源：https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-x86_64-20261111-git-bcde6b93cc.7z
+下載封包 SHA-256（已核對）：f259b5fd4b5c395617c948a4fadcdf55bba1c5282fb7c13e88626b3f71072baf
+核心檔案：engine/mpv.exe、engine/d3dcompiler_43.dll
+未安裝系統服務、未改預設檔案關聯。
+mpv 專案與授權：https://github.com/mpv-player/mpv
+操作文件：https://mpv.io/manual/stable/
