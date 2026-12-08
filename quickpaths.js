@@ -64,6 +64,7 @@ function renderQuickMenu(){
   if(current&&!store.pinned.some(e=>quickSame(e.path,current))){
     const foot=document.createElement('button');foot.type='button';foot.className='quick-foot';foot.dataset.act='pin-current';foot.textContent='釘選目前資料夾';menu.append(foot);
   }
+  const typed=document.createElement('button');typed.type='button';typed.className='quick-foot';typed.dataset.act='type-path';typed.textContent='輸入資料夾路徑…';menu.append(typed);
 }
 function positionQuickMenu(){const b=$('quickPaths').getBoundingClientRect(),m=$('quickMenu');m.style.top=Math.round(b.bottom+8)+'px';m.style.left=Math.max(8,Math.min(Math.round(b.left),innerWidth-m.offsetWidth-8))+'px'}
 function openQuickMenu(){renderQuickMenu();$('quickMenu').hidden=false;$('quickPaths').setAttribute('aria-expanded','true');positionQuickMenu();$('quickMenu').querySelector('.quick-open')?.focus({preventScroll:true})}
@@ -79,6 +80,7 @@ $('quickMenu').addEventListener('click',e=>{
   const open=e.target.closest('.quick-open'),act=e.target.closest('[data-act]');
   if(open){openQuickPath(state.kind,open.dataset.path);return}
   if(!act)return;
+  if(act.dataset.act==='type-path'){closeQuickMenu();$('pathDialog').showModal();$('pathInput').value=activeCatalogue().rootPath||'';$('pathInput').focus();return}
   const kind=state.kind,path=act.dataset.path||activeCatalogue().rootPath;
   if(act.dataset.act==='pin'||act.dataset.act==='pin-current')pinQuickPath(kind,path);
   else if(act.dataset.act==='unpin')unpinQuickPath(kind,path);

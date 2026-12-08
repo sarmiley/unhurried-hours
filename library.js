@@ -374,7 +374,7 @@ function initLibraryFeatures(){let previous={};try{previous=JSON.parse(localStor
  resize.onkeydown=e=>{if(!['ArrowLeft','ArrowRight'].includes(e.code))return;e.preventDefault();e.stopPropagation();state.drawerWidth=Math.max(280,Math.min(innerWidth-16,1000,state.drawerWidth+(e.code==='ArrowLeft'?40:-40)*(state.drawerSide==='left'?-1:1)));$('drawer').style.setProperty('--drawer-width',state.drawerWidth+'px');persist()};
  let stageResizeFrame=0;
  new ResizeObserver(()=>{if(!state.single||stageResizeFrame)return;stageResizeFrame=requestAnimationFrame(()=>{stageResizeFrame=0;if(state.single)applySingleZoom()})}).observe($('stage'));
- $('openPath').onclick=()=>{$('pathDialog').showModal();$('pathInput').value=activeCatalogue().rootPath||'';$('pathInput').focus()};$('pathForm').onsubmit=e=>{e.preventDefault();let path=$('pathInput').value.trim();if(!path)return;if(window.chrome?.webview){chrome.webview.postMessage({action:'open-path',kind:state.kind,path});$('pathDialog').close()}else announce('直接路徑請使用EXE；HTML版本請選擇資料夾。')};$('closePath').onclick=()=>$('pathDialog').close();
+ $('pathForm').onsubmit=e=>{e.preventDefault();let path=$('pathInput').value.trim();if(!path)return;if(window.chrome?.webview){chrome.webview.postMessage({action:'open-path',kind:state.kind,path});$('pathDialog').close()}else announce('直接路徑請使用EXE；HTML版本請選擇資料夾。')};$('closePath').onclick=()=>$('pathDialog').close();
  window.previewAPI.metrics=()=>Object.fromEntries(Object.entries(libraries).map(([k,v])=>[k,{...v.metrics,items:v.items.length,loading:v.loading,rootKey:v.rootKey}]));window.previewAPI.stopScan=stopScan;
 }
 
