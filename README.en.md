@@ -6,7 +6,7 @@ An offline Windows reader and player for comics, novels and videos — all under
 
 Unhurried Hours is a Windows desktop app. Point it at the folders where you keep your collection and read comics, read novels and watch videos in one place. Everything stays on your computer: no uploads, no account. The interface is in Traditional Chinese.
 
-![Comic library with a continue-reading row and a wall of covers](docs/library.jpg)
+![Comic library with a continue-reading row and a wall of covers](docs/hero_en.jpg)
 
 ## Open it right where you left off
 
@@ -16,23 +16,21 @@ A collection deserves better than a list of folder names. Unhurried Hours lays i
 
 Turn single pages or scroll continuously, zoom freely, or switch on auto-reading and sit back.
 
-![Comic reader](docs/comic.jpg)
+![Comic reader](docs/comic_en.jpg)
 
 ### Videos
 
 Your videos get a cover wall too. MP4, MKV, AVI and TS all play in the same window — no second player needed.
 
-![Video library](docs/videos.jpg)
-
-![Video player](docs/player.jpg)
+![Video library](docs/video_en.jpg)
 
 ### Novels
 
 Four backgrounds, three typefaces. Adjust font size, line height and page width until it is easy on your eyes, or read vertically.
 
-![Novel reader with typography settings](docs/novel.jpg)
+![Novel reader with typography settings](docs/novel_en.jpg)
 
-<sub>All titles shown in the screenshots are demo material.</sub>
+<sub>All titles shown in the screenshots are demo material with AI-generated art.</sub>
 
 ## Features
 
