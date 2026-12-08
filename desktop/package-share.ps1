@@ -17,7 +17,7 @@ $files=@{
  'desktop\WebView2-NOTICE.txt'='授權\WebView2-NOTICE.txt'
 }
 foreach($source in $files.Keys){Copy-Item -LiteralPath (Join-Path $projectRoot $source) -Destination (Join-Path $stage $files[$source])}
-# Compile a separate edition: it never embeds the owner's personal defaults.
+# Compile a separate edition: it never embeds local defaults.
 $assembly=[Reflection.Assembly]::LoadFile((Join-Path $projectRoot '慢讀隨映.exe'))
 $resources=@{'Microsoft.Web.WebView2.Core.dll'='lib\net462\Microsoft.Web.WebView2.Core.dll';'Microsoft.Web.WebView2.WinForms.dll'='lib\net462\Microsoft.Web.WebView2.WinForms.dll';'WebView2Loader.dll'='runtimes\win-x64\native\WebView2Loader.dll';'WebView2-LICENSE.txt'='LICENSE.txt';'WebView2-NOTICE.txt'='NOTICE.txt'}
 foreach($name in $resources.Keys){$dest=Join-Path (Join-Path $taskRoot 'sdk') $resources[$name];New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null;$stream=$assembly.GetManifestResourceStream($name);$out=[IO.File]::Create($dest);try{$stream.CopyTo($out)}finally{$out.Dispose();$stream.Dispose()}}
