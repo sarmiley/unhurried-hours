@@ -14,6 +14,7 @@ Unhurried Hours is a Windows desktop app. Point it at the folders where you keep
 - **A reading page you can shape**: font size, line height, page width, typeface, background, vertical text and auto-scroll.
 - **Two ways to read comics**: single page or continuous scroll, with zoom and auto-reading.
 - **Plays what you have**: MKV, AVI, TS and other videos play right in the main window.
+- **Smooth playback**: if video motion looks uneven, turn this on to match playback to your screen's refresh rate.
 - **One-click archive**: move finished titles to an archive folder you choose; files with the same name are never overwritten.
 - **Easy to keep tidy**: favorites, quick switching between folders, and removal to the Recycle Bin.
 
@@ -41,6 +42,7 @@ Unhurried Hours is a Windows desktop app. Point it at the folders where you keep
 | Home / End | First / last comic page |
 | + / − | Zoom / image width |
 | Space | Comic auto-reading / video play and pause |
+| S | Toggle smooth video playback |
 | Enter, F11 | Fullscreen |
 | Esc, mouse back button | Back to the library |
 
