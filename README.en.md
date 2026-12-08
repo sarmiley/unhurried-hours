@@ -25,7 +25,7 @@ An offline Windows reader and player for comics, novels and videos — all under
 2. Pick comics, videos or novels in the left sidebar.
 3. Click 開啟資料夾 (Open folder), or use the ellipsis button next to it to paste a full path.
 
-Settings, cache and progress live in the `播放器資料` folder next to the program; move it together with the app. It holds personal records, so remove it before sharing the program.
+Your settings and progress are kept in the `播放器資料` folder next to the program. Keep it when you move or update the app and you can pick up where you left off.
 
 ## Supported formats
 
