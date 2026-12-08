@@ -44,7 +44,7 @@ Four backgrounds, three typefaces. Adjust font size, line height and page width 
 - **A reading page you can shape**: font size, line height, page width, typeface, background, vertical text and auto-scroll.
 - **Two ways to read comics**: single page or continuous scroll, with zoom and auto-reading.
 - **Plays what you have**: MKV, AVI, TS and other videos play right in the main window.
-- **Smooth playback**: if video motion looks uneven, turn this on to match playback to your screen's refresh rate.
+- **Smooth playback**: on by default; matches video playback to your screen's refresh rate so motion stays even. Turn it off in Settings or with S.
 - **One-click archive**: move finished titles to an archive folder you choose; files with the same name are never overwritten.
 - **Easy to keep tidy**: favorites, quick switching between folders, and removal to the Recycle Bin.
 
