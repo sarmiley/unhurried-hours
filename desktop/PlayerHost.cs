@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -140,6 +141,16 @@ internal sealed class PlayerWindow : Form {
     bool pictureReady,flushing,flushed;
     const int ThumbSlots=4;
     readonly System.Threading.SemaphoreSlim thumbSlots=new System.Threading.SemaphoreSlim(ThumbSlots,ThumbSlots);
+    // A spinning disk reads one file after another faster than two at once; decoding still overlaps.
+    readonly System.Threading.SemaphoreSlim readTurn=new System.Threading.SemaphoreSlim(1,1);
+    readonly Dictionary<string,bool> spinning=new Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase);
+    async Task<T> ReadInTurn<T>(string source,System.Threading.CancellationToken cancel,Func<T> read){
+        string drive=Path.GetPathRoot(source);bool spins;
+        if(!spinning.TryGetValue(drive,out spins))spinning[drive]=spins=SeekPenalty(source);
+        if(!spins)return await Task.Run(read);
+        await readTurn.WaitAsync(cancel);
+        try{return await Task.Run(read);}finally{readTurn.Release();}
+    }
     string mutatingSource;
     System.Threading.CancellationTokenSource thumbCancel=new System.Threading.CancellationTokenSource();
     string surfaceSession;Rectangle surfaceBounds,surfaceBar,surfaceDock,surfacePeek;bool surfaceVisible,surfaceOverlay,embedTest,inputWritten;
@@ -405,6 +416,9 @@ internal sealed class PlayerWindow : Form {
             if((string)action=="prepare-compatible-video"){await PrepareCompatibleVideo(message);return;}
             if((string)action=="drop-compatible-video"){StopCompatibleVideo();return;}
             if((string)action=="video-thumb"){await SendVideoThumb(message);return;}
+            if((string)action=="video-cover"){await SendVideoCover(message);return;}
+            if((string)action=="video-covers"){await SendVideoCovers(message);return;}
+            if((string)action=="video-lengths"){await SendVideoLengths(message);return;}
             if((string)action=="video-peek"){await SendVideoPeek(message);return;}
             if((string)action=="cancel-video-peek"){peekCancel.Cancel();return;}
             if((string)action=="forget-files"){selectedFiles.Remove(kind);return;}
@@ -502,11 +516,16 @@ internal sealed class PlayerWindow : Form {
         pictureReady=true;videoSurface=(PicturePanel)player.Surface;ApplySurface();
         var old=outgoingVideo;outgoingVideo=null;Retire(old);
     }
-    string ResolveVideo(Dictionary<string,object> message){
+    string ResolveVideo(Dictionary<string,object> message){return VideoSource(message)();}
+    // What the window knows is looked up now; the disk is only touched when the result is called.
+    Func<string> VideoSource(Dictionary<string,object> message){
         string path=Convert.ToString(message["path"]),key=message.ContainsKey("rootKey")?Convert.ToString(message["rootKey"]):"",source;
         Dictionary<string,string> picked;
-        if(String.IsNullOrEmpty(key)&&selectedFiles.TryGetValue("video",out picked)&&picked.TryGetValue(path,out source)){}
-        else {string root;if(!roots.TryGetValue("video",out root)||key!=RootKey("video",root))throw new IOException("片庫已切換，請重新選取影片。");source=MediaFileActions.Resolve(root,path,VerifiedDirCache("video"));}
+        if(String.IsNullOrEmpty(key)&&selectedFiles.TryGetValue("video",out picked)&&picked.TryGetValue(path,out source))return ()=>PlayableVideo(source);
+        string root;if(!roots.TryGetValue("video",out root)||key!=RootKey("video",root))throw new IOException("片庫已切換，請重新選取影片。");
+        var known=VerifiedDirCache("video");return ()=>PlayableVideo(MediaFileActions.Resolve(root,path,known));
+    }
+    static string PlayableVideo(string source){
         string ext=Path.GetExtension(source);
         if(!File.Exists(source)||String.IsNullOrEmpty(ext)||!VideoExtensions.Contains(ext))throw new IOException("不是支援的本機影片。");
         return source;
@@ -525,6 +544,93 @@ internal sealed class PlayerWindow : Form {
             finally{thumbSlots.Release();}
         }catch(OperationCanceledException){skipped=true;}catch(IOException){missing=true;}catch(Exception){}
         Post(new{action="video-thumb-result",requestId=request,data=data,seconds=seconds,missing=missing,cancelled=skipped||cancel.IsCancellationRequested});
+    }
+    // One compressed key frame and the length, read straight from the file; the page decodes it.
+    async Task SendVideoCover(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]);var cancel=thumbCancel.Token;bool skipped=false,missing=false;Mp4Cover cover=null;
+        coversAwaited++;
+        try{
+            string source=await Task.Run(VideoSource(message));
+            await thumbSlots.WaitAsync(cancel);
+            try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();cover=await ReadInTurn(source,cancel,()=>Mp4Cover.Read(source,cancel));}
+            finally{thumbSlots.Release();}
+        }catch(OperationCanceledException){skipped=true;}catch(IOException){missing=true;}catch(Exception){}finally{coversAwaited--;}
+        PostCover(request,cover,missing,skipped||cancel.IsCancellationRequested);
+    }
+    void PostCover(string request,Mp4Cover cover,bool missing,bool skipped){
+        if(cover==null||cover.Key==null||skipped)Post(new{action="video-cover-result",requestId=request,missing=missing,cancelled=skipped});
+        else Post(new{action="video-cover-result",requestId=request,missing=false,cancelled=false,seconds=cover.Seconds,codec=cover.Codec,width=cover.Width,height=cover.Height,config=Convert.ToBase64String(cover.Config),data=Convert.ToBase64String(cover.Key)});
+    }
+    // Covers nobody is waiting for yet. All indexes first, then all frames, each round in the order the
+    // files lie on the disk and several at a time: less than half the time per file on a spinning disk.
+    int coversAwaited;
+    sealed class CoverJob{internal string Request,Source;internal Func<string> Locate;internal Mp4Cover Cover;internal bool Missing,Done;internal long Place;}
+    async Task SendVideoCovers(Dictionary<string,object> message){
+        var cancel=thumbCancel.Token;var list=message["items"] as System.Collections.ArrayList;var jobs=new List<CoverJob>();
+        if(list==null)return;
+        bool soon=message.ContainsKey("soon")&&Equals(message["soon"],true);if(soon)coversAwaited++;
+        foreach(object entry in list){
+            var one=entry as Dictionary<string,object>;if(one==null||jobs.Count>=64)continue;
+            var job=new CoverJob{Request=Convert.ToString(one["requestId"])};jobs.Add(job);
+            try{job.Locate=VideoSource(new Dictionary<string,object>{{"path",one["path"]},{"rootKey",message["rootKey"]}});}
+            catch(IOException){job.Missing=true;}
+        }
+        bool held=false;
+        try{
+            // One slot for the whole batch: archiving waits for it, and it stops at the next file.
+            await thumbSlots.WaitAsync(cancel);held=true;
+            foreach(var job in jobs){
+                cancel.ThrowIfCancellationRequested();if(mutatingSource!=null)throw new OperationCanceledException();
+                if(job.Locate==null)continue;var one=job;
+                try{await Task.Run(()=>{one.Source=one.Locate();one.Place=DiskPlace(one.Source,0);});}
+                catch(IOException){job.Missing=true;}catch(UnauthorizedAccessException){job.Missing=true;}
+            }
+            await EachByPlace(jobs,cancel,soon,job=>{job.Cover=Mp4Cover.Find(job.Source,cancel);if(job.Cover!=null)job.Place=DiskPlace(job.Source,job.Cover.Offset);});
+            await EachByPlace(jobs,cancel,soon,job=>{if(job.Cover!=null&&!job.Cover.Fetch(job.Source,cancel))job.Cover=null;},true);
+        }catch(OperationCanceledException){}catch(Exception){}finally{if(held)thumbSlots.Release();if(soon)coversAwaited--;}
+        foreach(var job in jobs)if(!job.Done)PostCover(job.Request,null,job.Missing,!job.Missing);
+    }
+    async Task EachByPlace(List<CoverJob> jobs,System.Threading.CancellationToken cancel,bool soon,Action<CoverJob> read,bool last=false){
+        var queue=new Queue<CoverJob>(jobs.FindAll(job=>job.Source!=null&&!job.Missing).OrderBy(job=>job.Place));
+        Func<Task> lane=async()=>{
+            while(queue.Count>0){
+                cancel.ThrowIfCancellationRequested();
+                // A cover that somebody is looking at goes first.
+                if(!soon&&coversAwaited>0){await Task.Delay(15,cancel);continue;}
+                var job=queue.Dequeue();
+                if(mutatingSource!=null&&MediaFileActions.Within(job.Source,mutatingSource))throw new OperationCanceledException();
+                try{await Task.Run(()=>read(job));}catch(IOException){job.Missing=true;job.Cover=null;}catch(UnauthorizedAccessException){job.Missing=true;job.Cover=null;}
+                if(last&&!cancel.IsCancellationRequested){job.Done=true;PostCover(job.Request,job.Cover,job.Missing,false);job.Cover=null;}
+            }
+        };
+        var lanes=new Task[8];for(int i=0;i<lanes.Length;i++)lanes[i]=lane();await Task.WhenAll(lanes);
+    }
+    // The cluster a position in a file is stored at; only its order matters, so 0 is fine when unknown.
+    static long DiskPlace(string file,long offset){
+        try{using(var handle=CreateFile(file,0x80,7,IntPtr.Zero,3,0,IntPtr.Zero)){
+            if(handle.IsInvalid)return 0;
+            long from=offset/4096;var found=new byte[32];int size;
+            DeviceIoControl(handle,0x90073,ref from,8,found,found.Length,out size,IntPtr.Zero);
+            return size<32?0:BitConverter.ToInt64(found,24)+Math.Max(0,from-BitConverter.ToInt64(found,8));
+        }}catch(Exception){return 0;}
+    }
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device,uint code,ref long input,int inputSize,byte[] output,int outputSize,out int returned,IntPtr overlapped);
+    // Lengths for a batch of videos, one after another: a few milliseconds each. -1 means the file is not there.
+    async Task SendVideoLengths(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]);var cancel=thumbCancel.Token;var list=message["paths"] as System.Collections.ArrayList;
+        var found=new List<double>();int from=0;bool stopped=false;var since=System.Diagnostics.Stopwatch.StartNew();
+        for(int i=0;list!=null&&i<list.Count&&i<200&&!stopped;i++){
+            double seconds=0;
+            try{
+                string source=await Task.Run(VideoSource(new Dictionary<string,object>{{"path",list[i]},{"rootKey",message["rootKey"]}}));
+                await thumbSlots.WaitAsync(cancel);
+                try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();seconds=await ReadInTurn(source,cancel,()=>Mp4Cover.Length(source,cancel));}
+                finally{thumbSlots.Release();}
+            }catch(OperationCanceledException){stopped=true;break;}catch(IOException){seconds=-1;}catch(Exception){}
+            found.Add(seconds);
+            if(since.ElapsedMilliseconds>120){Post(new{action="video-lengths-result",requestId=request,from=from,seconds=found.ToArray(),done=false});from+=found.Count;found.Clear();since.Restart();}
+        }
+        Post(new{action="video-lengths-result",requestId=request,from=from,seconds=found.ToArray(),done=true,cancelled=stopped});
     }
     string ControlsFile(){
         string controls=Path.Combine(Program.DataRoot,"compatible-input.conf");
@@ -606,6 +712,7 @@ internal sealed class PlayerWindow : Form {
         if(command=="pause"){player.Send("set_property","pause",true);return;}
         double value=Bounded(message,"value",Double.MinValue,-86400000,86400000);
         if(value==Double.MinValue)return;
+        if(command.StartsWith("seek"))player.ForgetResume();
         if(command=="seek-relative")player.Send("seek",Math.Max(-600,Math.Min(600,value)),"relative+exact");
         else if(command=="seek-absolute")player.Send("seek",Math.Max(0,player.Duration>0?Math.Min(player.Duration,value):value),"absolute+exact");
         else if(command=="volume")player.Send("set_property","volume",Math.Max(0,Math.Min(100,value)));

@@ -15,7 +15,32 @@
     signal.addEventListener('abort',stop,{once:true});thumbRequests.set(requestId,{resolve,reject,stop});
     chrome.webview.postMessage({action:'video-thumb',kind:'video',path:item.path||item.name,rootKey:item.rootKey||libraries.video.rootKey||'',requestId});
   });};
-  window.cancelNativeThumbs=function(){if(!thumbRequests.size)return;chrome.webview.postMessage({action:'cancel-video-thumbs'});for(const request of [...thumbRequests.values()])request.stop();};
+  // The same from the file itself, without starting a decoder. Resolves to null when only the decoder can help.
+  // group: several asked for in one go are read together, in the order they lie on the disk;
+  // 'soon' when they are on screen, anything else when nobody is waiting yet.
+  const coverBatches={};
+  window.nativeVideoCover=function(item,signal,group){return new Promise((resolve,reject)=>{
+    const requestId='cover-'+Date.now()+'-'+Math.random().toString(36).slice(2),stop=()=>{thumbRequests.delete(requestId);reject(new DOMException('已取消封面工作','AbortError'));};
+    if(signal.aborted){stop();return;}
+    signal.addEventListener('abort',stop,{once:true});thumbRequests.set(requestId,{resolve,reject,stop});
+    const path=item.path||item.name,rootKey=item.rootKey||libraries.video.rootKey||'';
+    if(!group){chrome.webview.postMessage({action:'video-cover',kind:'video',path,rootKey,requestId});return;}
+    const soon=group==='soon',name=soon+rootKey;
+    if(!coverBatches[name]){const items=coverBatches[name]=[];setTimeout(()=>{
+      if(coverBatches[name]===items)delete coverBatches[name];
+      const wanted=items.filter(one=>thumbRequests.has(one.requestId));
+      if(wanted.length)chrome.webview.postMessage({action:'video-covers',kind:'video',rootKey,soon,items:wanted});
+    },soon?8:0);}
+    coverBatches[name].push({path,requestId});
+  });};
+  const lengthRequests=new Map();
+  // Reports each length as soon as it is known; resolves to false when it was interrupted.
+  window.nativeVideoLengths=function(items,rootKey,found){return new Promise(resolve=>{
+    const requestId='lengths-'+Date.now()+'-'+Math.random().toString(36).slice(2);lengthRequests.set(requestId,{items,found,resolve});
+    chrome.webview.postMessage({action:'video-lengths',kind:'video',paths:items.map(item=>item.path||item.name),rootKey,requestId});
+  });};
+  const fromBase64=text=>Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+  window.cancelNativeThumbs=function(){if(!thumbRequests.size&&!lengthRequests.size)return;chrome.webview.postMessage({action:'cancel-video-thumbs'});for(const request of [...thumbRequests.values()])request.stop();for(const request of lengthRequests.values())request.resolve(false);lengthRequests.clear();};
   window.stopNativeScan=function(kind){for(const [id,stream]of scans){if(stream.kind!==kind)continue;stream.done=true;stream.queue.length=0;stream.wake?.();scans.delete(id);finishedScans.add(id);chrome.webview.postMessage({action:'stop-native-scan',kind,scanId:id});}};
   function scanFiles(data,handle){
     stopNativeScan(data.kind);const stream={kind:data.kind,queue:[],done:false,wake:null};scans.set(data.scanId,stream);
@@ -33,6 +58,8 @@
   chrome.webview.addEventListener('message',async function(event){
     try{
       if(event.data.action==='video-thumb-result'){const pending=thumbRequests.get(event.data.requestId);if(!pending)return;thumbRequests.delete(event.data.requestId);if(event.data.cancelled)pending.stop();else if(event.data.data)pending.resolve({blob:new Blob([Uint8Array.from(atob(event.data.data),c=>c.charCodeAt(0))],{type:'image/jpeg'}),seconds:event.data.seconds});else pending.reject(Object.assign(Error(event.data.missing?'找不到影片檔':'此編碼無法擷取封面'),{missing:Boolean(event.data.missing)}));return}
+      if(event.data.action==='video-cover-result'){const d=event.data,pending=thumbRequests.get(d.requestId);if(!pending)return;thumbRequests.delete(d.requestId);if(d.cancelled)pending.stop();else if(d.missing)pending.reject(Object.assign(Error('找不到影片檔'),{missing:true}));else pending.resolve(d.data?{seconds:d.seconds,codec:d.codec,width:d.width,height:d.height,config:fromBase64(d.config),data:fromBase64(d.data)}:null);return}
+      if(event.data.action==='video-lengths-result'){const d=event.data,pending=lengthRequests.get(d.requestId);if(!pending)return;d.seconds.forEach((seconds,i)=>{const item=pending.items[d.from+i];if(item)pending.found(item,seconds)});if(d.done){lengthRequests.delete(d.requestId);pending.resolve(!d.cancelled)}return}
       if(event.data.action==='video-peek-result'||event.data.action==='backup-result'){window.flowReply?.(event.data);return}
       if(event.data.action==='host-back'){returnToLibrary();return}
       const objects=Array.from(event.additionalObjects||[]);

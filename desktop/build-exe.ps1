@@ -31,6 +31,7 @@ $arguments=@('/nologo','/target:winexe','/platform:x64','/optimize+',"/out:$outp
 $arguments+=(Join-Path $PSScriptRoot 'NativeFolderPicker.cs')
 $arguments+=(Join-Path $PSScriptRoot 'MediaFileActions.cs')
 $arguments+=(Join-Path $PSScriptRoot 'CompatibleVideo.cs')
+$arguments+=(Join-Path $PSScriptRoot 'Mp4Cover.cs')
 $arguments+=(Join-Path $PSScriptRoot 'DirectoryScan.cs')
 if($ShareEdition){$arguments+='/define:SHARE_EDITION'}
 # Optional local defaults (gitignored); never embedded in the share edition.

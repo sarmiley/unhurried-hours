@@ -69,7 +69,14 @@ internal sealed class CompatibleVideo : IDisposable {
             // Transport streams can seek to a later keyframe: decode a short lead-in.
             args.Add("--hr-seek-demuxer-offset=3");
             resumeAt=start;resumePending=start>0.5;
-        }else args.Add("--start="+Number(start));
+        }else{
+            args.Add("--start="+Number(start));
+            // Files cut into hundreds of parts open in a fraction of the time when the parts are not visited.
+            var enough=new System.Threading.CancellationTokenSource(1500);
+            var parts=Task.Run(()=>Mp4Cover.InManyParts(file,enough.Token));
+            if(await Task.WhenAny(parts,Task.Delay(1500))==parts&&parts.Status==TaskStatus.RanToCompletion&&parts.Result)args.Add("--demuxer-lavf-o=fflags=+ignidx");
+            if(disposed)return;
+        }
         if(testing&&!embedTest){args.Add("--vo=null");args.Add("--ao=null");args.Add("--force-window=no");}
         else{
             args.Add("--force-window=yes");
@@ -165,7 +172,20 @@ internal sealed class CompatibleVideo : IDisposable {
         }
     }
     internal void Send(params object[] command){lock(gate){if(disposed||writer==null)return;try{writer.WriteLine(json.Serialize(new{command=command}));}catch(IOException){}}}
+    bool resumeWaiting,resumeWaited;
+    // The first length reported can be a fraction of a second, with the real one right behind it.
+    async void WaitForLength(){
+        if(resumeWaiting)return;resumeWaiting=true;
+        await Task.Delay(1200);
+        resumeWaited=true;if(!disposed&&resumePending)Resume();
+    }
+    // The user chose another place while the length was still being waited for.
+    internal void ForgetResume(){
+        if(!resumePending)return;
+        resumePending=false;if(unpauseAfterResume)Send("set_property","pause",Hold||Curtain);CheckFirstFrame();
+    }
     void Resume(){
+        if(resumeAt>Duration-1&&!resumeWaited){WaitForLength();return;}
         resumePending=false;
         // A joined recording only reveals its full length as it is read. A position
         // beyond the known length would clamp to the end and count as finished.

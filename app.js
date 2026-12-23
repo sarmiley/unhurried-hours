@@ -316,18 +316,43 @@ $('stage').addEventListener('dblclick',e=>{
 $('stage').addEventListener('scroll',()=>{if(stageScrollFrame||state.single||state.current?.type!=='comic')return;stageScrollFrame=requestAnimationFrame(()=>{stageScrollFrame=0;if(state.single||state.current?.type!=='comic'||managePageWindow())return;const stage=$('stage');for(const el of stage.children){if(el.dataset.page!==undefined&&el.getBoundingClientRect().bottom>100){const n=Number(el.dataset.page);if(n!==state.page){state.page=n;noteReaderPosition(state.current,n);updatePageLabel();saveProgress(false)}break}}})},{passive:true});
 window.addEventListener('beforeunload',()=>{saveProgress(true);persist();revokeURLs()});
 // The disk starts on the first page while the mouse button is still down.
-document.addEventListener('pointerdown',e=>{
- const card=e.button===0&&!e.ctrlKey&&!e.shiftKey&&!selecting&&$('viewer').hidden&&e.target.closest('[data-open]'),item=card&&findItemById(activeCatalogue(),card.dataset.open);
- if(!item||item.demo)return;
+let openingDeadline=0;
+function prepareOpening(target,hovering){
+ openingDeadline=performance.now()+60000;
+ const card=!selecting&&$('viewer').hidden&&target?.closest?.('[data-open]'),item=card&&findItemById(activeCatalogue(),card.dataset.open);
+ if(!item||item.demo||activeCatalogue().mutating)return;
+ fillHoldUntil=performance.now()+700;
  if(item.type==='video'){
   if(!window.prepareCompatibleVideo||!(MPV_ONLY_RE.test(item.path||item.name||item.title)||smoothRoute(item)))return;
   prepareCompatibleVideo(item);clearTimeout(videoAheadTimer);
-  videoAheadTimer=setTimeout(()=>{if($('viewer').hidden)dropCompatibleVideo()},2500);
+  videoAheadTimer=setTimeout(function check(){
+   if(!$('viewer').hidden)return;
+   if(hovering&&restCard?.isConnected&&restCard===card&&performance.now()<openingDeadline){videoAheadTimer=setTimeout(check,1000);return}
+   dropCompatibleVideo();
+  },2500);
   return;
  }
  if(item.type!=='comic')return;
  const index=startPageIndex(item),page=item.pages[index];
- if(page&&!readerPool.has(page)&&readerBusy<2){loadReaderImage({page,item,index});restReader()}
+ if(page&&!readerPool.has(page)&&readerBusy<2){
+  // Passing over many covers must not pile up full pages: the last two are enough.
+  const old=[...readerPool].filter(([,entry])=>entry.prepared&&!entry.loading);
+  for(const [key] of old.slice(0,-1))readerPool.delete(key);
+  loadReaderImage({page,item,index});const entry=readerPool.get(page);if(entry)entry.prepared=true;restReader();
+ }
+}
+document.addEventListener('pointerdown',e=>{if(e.button===0&&!e.ctrlKey&&!e.shiftKey)prepareOpening(e.target)},{passive:true});
+// Resting on a cover for a moment usually means it is about to be opened.
+let restCard=null,restTimer=0,shelfScrolledAt=-Infinity;
+function leaveCard(){clearTimeout(restTimer);restCard=null}
+document.documentElement.addEventListener('pointerleave',leaveCard);window.addEventListener('blur',leaveCard);document.addEventListener('visibilitychange',leaveCard);
+window.addEventListener('scroll',()=>{shelfScrolledAt=performance.now();clearTimeout(restTimer);restCard=null},{passive:true});
+document.addEventListener('pointermove',e=>{
+ if(e.pointerType!=='mouse'||e.buttons||performance.now()-shelfScrolledAt<200)return;
+ const card=$('viewer').hidden?e.target.closest?.('#grid [data-open],#resumeGrid [data-open]'):null;
+ if(card===restCard)return;
+ clearTimeout(restTimer);restCard=card;
+ if(card)restTimer=setTimeout(()=>{if(restCard===card&&card.isConnected)prepareOpening(card,true)},160);
 },{passive:true});
 document.querySelectorAll('dialog').forEach(dialog=>dialog.addEventListener('close',showChrome));
 pressables();demo();

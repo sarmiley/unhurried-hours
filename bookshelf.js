@@ -33,7 +33,7 @@ function renderShelfGrid(list,force=false){
  if(!force){pressables(grid);syncFavoriteButtons();hydrateMedia(grid)}
  // Covers for the next screens in the scrolling direction, then one screen back.
  const screen=Math.max(1,Math.ceil(innerHeight/Math.max(1,pitch)))*columns,back=start<shelfLastStart;shelfLastStart=start;
- warmShelf([...list.slice(start,end),...(back?list.slice(Math.max(0,start-3*screen),start).reverse():list.slice(end,end+3*screen)),...(back?list.slice(end,end+screen):list.slice(Math.max(0,start-screen),start).reverse())]);
+ warmShelf([...list.slice(start,end),...(back?list.slice(Math.max(0,start-3*screen),start).reverse():list.slice(end,end+3*screen)),...(back?list.slice(end,end+screen):list.slice(Math.max(0,start-screen),start).reverse()),...list.slice(end,end+1500),...list.slice(Math.max(0,start-1500),start).reverse()]);
 }
 function scheduleShelfScroll(){if(shelfScrollFrame)return;shelfScrollFrame=requestAnimationFrame(()=>{shelfScrollFrame=0;if($('viewer').hidden)renderShelfGrid(shelfItems)})}
 window.addEventListener('scroll',scheduleShelfScroll,{passive:true});

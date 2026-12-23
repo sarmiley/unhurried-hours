@@ -354,7 +354,7 @@ let panelFilter='',panelToken=0;
 const coverMemory=new Map();
 // Covers here come from memory or the thumbnail cache only. The media disk is never read for them.
 async function cachedCover(item){
- const page=item.type==='comic'?item.pages[0]:item,ready=item.type==='comic'?page?.coverThumbURL||page?.url:page?.thumbURL;
+ const page=item.type==='comic'?item.pages[0]:item,ready=item.type==='comic'?page?.coverThumbURL||!page?.coverBroken&&page?.url:page?.thumbURL;
  if(ready)return ready;
  if(!page||item.type==='novel')return null;
  const key=thumbKeyOf(item,page,libraries[item.type]);if(!key)return null;

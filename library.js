@@ -9,7 +9,7 @@ const GENERIC_CHAPTER_RE=/^(?:第\s*[0-9０-９〇零一二三四五六七八九
 const blobLRU=new Map(),thumbLRU=new Map();
 // Spinning disks lose far more to seeking than they gain from parallel reads.
 function ioSlots(rotational,solid,kind=state.kind){return libraries[kind].rotational===false?solid:rotational}
-const THUMB_LIMIT=12000,THUMB_MEMORY=1600;
+const THUMB_LIMIT=12000,THUMB_MEMORY=4000;
 
 function prepareItem(item){
  if(!item)return item;
@@ -45,6 +45,7 @@ function activeCatalogue(){return libraries[state.kind]}
 function freshMetrics(){return {started:performance.now(),firstItemsMs:null,names:0,fileReads:0,thumbnailReads:0,cacheUsed:false,done:false}}
 function db(){if(!dbPromise)dbPromise=new Promise(resolve=>{try{let request=indexedDB.open('local-player-library-v2',1);request.onupgradeneeded=()=>{let d=request.result;d.createObjectStore('indexes');const thumbs=d.createObjectStore('thumbs',{keyPath:'key'});thumbs.createIndex('time','time')};request.onsuccess=()=>resolve(request.result);request.onerror=()=>resolve(null)}catch{resolve(null)}});return dbPromise}
 async function cacheGet(store,key){let d=await db();if(!d)return null;return new Promise(resolve=>{try{let r=d.transaction(store).objectStore(store).get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>resolve(null)}catch{resolve(null)}})}
+async function cacheDelete(store,key){const d=await db();if(d)await new Promise(resolve=>{try{const t=d.transaction(store,'readwrite');t.objectStore(store).delete(key);t.oncomplete=t.onerror=t.onabort=resolve}catch{resolve()}})}
 async function cachePut(store,key,value){let d=await db();if(!d)return;await new Promise(resolve=>{try{let t=d.transaction(store,'readwrite');if(store==='thumbs')t.objectStore(store).put(value);else t.objectStore(store).put(value,key);t.oncomplete=t.onerror=t.onabort=resolve}catch{resolve()}})}
 async function trimThumbs(force=false){if(!force&&++thumbWritesSinceTrim<200)return;thumbWritesSinceTrim=0;let d=await db();if(!d)return;let t=d.transaction('thumbs','readwrite'),s=t.objectStore('thumbs'),count=s.count();count.onsuccess=()=>{let remove=count.result-THUMB_LIMIT;if(remove<=200)return;let cursor=s.index('time').openCursor();cursor.onsuccess=()=>{let c=cursor.result;if(c&&remove-->0){c.delete();c.continue()}}}}
 function isProtectedBlob(page){
@@ -79,7 +80,7 @@ async function resolveFile(page){if(page.file)return page.file;if(page.filePromi
 function picture(page,alt,classes='',isCover=false){
  if(!page.mediaId)page.mediaId='media'+(++mediaSerial);
  mediaRefs.set(page.mediaId,page);
- const src=isCover?(page.coverThumbURL||page.url||placeholder):(page.url||placeholder);
+ const src=isCover?(page.coverThumbURL||!page.coverBroken&&page.url||placeholder):(page.url||placeholder);
  const attr=isCover?`data-cover="${page.mediaId}"`:`data-media="${page.mediaId}"`;
  return `<img class="${classes}" ${attr} src="${src}" alt="${escapeHTML(alt)}" decoding="async">`;
 }
@@ -100,6 +101,7 @@ function clearMedia(){
  for(const item of activeCatalogue().items){remove(item);item.pages?.forEach(remove)}
  for(const [old,entry]of thumbLRU){URL.revokeObjectURL(entry.url);activeURLs.delete(entry.url);if(old[entry.field]===entry.url)old[entry.field]=null}
  thumbLRU.clear();
+ for(const kind of Object.keys(warmedLibraries)){delete warmedLibraries[kind];delete firstScreens[kind]}
 }
 const pendingMedia=new WeakSet();
 function ensureImageObserver(){
@@ -117,6 +119,9 @@ function queueMedia(img){
  if(state.current)return;
  const refId=img.dataset.media||img.dataset.cover||img.dataset.video||img.dataset.novel;
  const job={img,page:mediaRefs.get(refId),thumb:Boolean(img.dataset.video),novel:Boolean(img.dataset.novel),cover:Boolean(img.dataset.cover),cat:state.kind};
+ // Prepared in advance: nothing to wait for.
+ const ready=job.thumb?job.page?.thumbURL:job.cover?job.page?.coverThumbURL:null;
+ if(ready){img.src=ready;if(job.thumb)img.classList.add('ready');return}
  pendingMedia.add(img);
  mediaQueue.push(job);
  peekThumb(job);
@@ -139,20 +144,22 @@ function hydrateMedia(root=document){
  const observer=ensureImageObserver();
  root.querySelectorAll('img[data-media],img[data-cover],img[data-video],img[data-novel]').forEach(img=>{
   if(img.classList.contains('page'))return;
-  const needsLoad=img.dataset.novel?(!img.classList.contains('ready')&&novelHasCover(mediaRefs.get(img.dataset.novel))):img.dataset.video?(!img.classList.contains('ready')&&!mediaRefs.get(img.dataset.video)?.thumbFailed):(img.src===placeholder);
+  const needsLoad=img.dataset.novel?(!img.classList.contains('ready')&&novelHasCover(mediaRefs.get(img.dataset.novel))):img.dataset.video?(!img.classList.contains('ready')&&!mediaRefs.get(img.dataset.video)?.thumbFailed):(img.src===placeholder&&!mediaRefs.get(img.dataset.cover||img.dataset.media)?.coverFailed);
   if(needsLoad)observer.observe(img);
  });
  pumpMedia();
 }
 async function withThumbCaptureSlot(fn){
- while(thumbCaptureBusy>=ioSlots(2,4))await new Promise(resolve=>thumbCaptureWaiters.push(resolve));
+ while(thumbCaptureBusy>=ioSlots(2,4,'video'))await new Promise(resolve=>thumbCaptureWaiters.push(resolve));
  thumbCaptureBusy++;thumbWorking=true;
  try{return await fn()}finally{thumbCaptureBusy--;thumbWorking=thumbCaptureBusy>0;const next=thumbCaptureWaiters.shift();if(next)next()}
 }
 function pumpMedia(){
  mediaQueue=mediaQueue.filter(job=>{const keep=job.img.isConnected&&job.page&&!state.current;if(!keep)pendingMedia.delete(job.img);return keep});
  if(activeCatalogue().mutating)return;
- const slots=ioSlots(2,6);
+ // Videos on screen are read together; how many really run at once is up to the host.
+ const slots=state.kind==='video'&&window.nativeVideoCover?16:ioSlots(2,6);
+ if(state.kind==='video')fillLengths();
  if(!mediaQueue.length&&!mediaWorking)armFill();
  if(!mediaQueue.length||mediaWorking>=slots)return;
  // What is on screen now comes first, then whatever is nearest to it.
@@ -174,6 +181,27 @@ function pumpMedia(){
 }
 // Further ahead than the queue reaches, fetch only covers that already exist in the
 // thumbnail cache (program folder). This never touches the media disk.
+// The library that is not on screen: whatever the cache already has goes into memory as well.
+const warmedLibraries={},firstScreens={};
+async function warmLibrary(kind){
+ const cat=libraries[kind],stamp=fillStamp(cat);
+ if(warmedLibraries[kind]===stamp||!fillMayRun(cat))return;
+ warmedLibraries[kind]=stamp;await loadThumbKeys();
+ const field=kind==='comic'?'coverThumbURL':'thumbURL',items=getSortedCatalogueItems(cat,cat.settings.sortMode||'name-asc').slice(0,2500);
+ for(let at=0;at<items.length&&warmedLibraries[kind]===stamp&&fillStamp(cat)===stamp;at+=24){
+  await Promise.all(items.slice(at,at+24).map(async item=>{
+   const page=coverPageOf(item),key=page&&!page[field]&&thumbKeyOf(item,page,cat);
+   if(!key||!thumbKeysDone.has(key))return;
+   const cached=await cacheGet('thumbs',key);
+   if(!cached?.blob||page[field]||fillStamp(cat)!==stamp)return;
+   const url=URL.createObjectURL(cached.blob);activeURLs.add(url);keepThumb(page,url,field);
+  }));
+ }
+ // Its first screen is decoded too, so that turning to it shows pictures from the first frame.
+ if(state.kind!==kind&&fillStamp(cat)===stamp)firstScreens[kind]=items.slice(0,48).map(item=>{
+  const image=new Image(),url=coverPageOf(item)?.[field];if(url){image.src=url;image.decode().catch(()=>{})}return image;
+ });
+}
 let shelfWarmToken=0,shelfWarmBusy=false,shelfWarmNext=null;
 const thumbKeyOf=(item,page,cat)=>page.size==null||page.mtime==null?null:item.type==='comic'?'c|'+(cat.rootKey||'session')+'|'+page.path+'|'+page.size+'|'+page.mtime:(cat.rootKey||(item.sourcePath?'session:'+item.sourcePath:'session'))+'|'+item.id+'|'+page.size+'|'+page.mtime;
 function warmShelf(items){shelfWarmNext=items;if(!shelfWarmBusy)runShelfWarm()}
@@ -181,13 +209,21 @@ async function runShelfWarm(){
  shelfWarmBusy=true;
  try{
   while(shelfWarmNext){
-   const items=shelfWarmNext,token=shelfWarmToken,cat=activeCatalogue();shelfWarmNext=null;
+   const token=shelfWarmToken,cat=activeCatalogue(),wanted=shelfWarmNext;shelfWarmNext=null;
+   await loadThumbKeys();if(shelfWarmNext||token!==shelfWarmToken)continue;
+   // Known to be missing: the background pass makes those, asking the cache again is pointless.
+   const items=wanted.filter(item=>{
+    const page=item.type==='comic'?item.pages[0]:item;
+    if(item.type==='novel'||!page||(item.type==='comic'?page.coverThumbURL:page.thumbURL))return false;
+    const key=thumbKeyOf(item,page,cat);return Boolean(key)&&thumbKeysDone.has(key);
+   });
    for(let at=0;at<items.length&&!shelfWarmNext&&token===shelfWarmToken&&!state.current;at+=12){
     await Promise.all(items.slice(at,at+12).map(async item=>{
      if(item.type==='novel')return;
-     const page=item.type==='comic'?item.pages[0]:item,field=item.type==='comic'?'coverThumbURL':'thumbURL',key=page&&!page[field]&&!page.url&&thumbKeyOf(item,page,cat);
+     const page=item.type==='comic'?item.pages[0]:item,field=item.type==='comic'?'coverThumbURL':'thumbURL',key=page&&!page[field]&&thumbKeyOf(item,page,cat);
      if(!key)return;
      const cached=await cacheGet('thumbs',key);
+     if(!cached)thumbKeysDone.delete(key);
      if(!cached?.blob||token!==shelfWarmToken||page[field])return;
      const url=URL.createObjectURL(cached.blob);activeURLs.add(url);keepThumb(page,url,field);
     }));
@@ -214,9 +250,10 @@ async function createCoverThumbnailBlob(file){
   return blob;
  }finally{bitmap.close()}
 }
-async function loadComicCover(page,kind){
+// ahead: from the background pass, which also stores small files so that later nothing is read.
+async function loadComicCover(page,kind,ahead=false){
  if(page.coverThumbURL)return page.coverThumbURL;
- if(page.url)return page.url;
+ if(page.url&&!page.coverBroken&&!ahead)return page.url;
  const rootKey=libraries[kind].rootKey||'session';
  const hasMeta=page.size!=null&&page.mtime!=null;
  if(hasMeta){
@@ -232,24 +269,142 @@ async function loadComicCover(page,kind){
   const cached=await cacheGet('thumbs',key);
   if(cached?.blob){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);return keepThumb(page,url,'coverThumbURL')}
  }
- const leaf=page.name||file.name||'';
- if(file.size>90000&&RASTER_COVER_RE.test(leaf)&&typeof createImageBitmap==='function'){
-  try{
-   const blob=await createCoverThumbnailBlob(file);
-   if(blob){
-    if(page.rootHandle)page.file=null;
-    await cachePut('thumbs',key,{key,blob,time:Date.now()});
-    trimThumbs();
-    const url=URL.createObjectURL(blob);activeURLs.add(url);
-    return keepThumb(page,url,'coverThumbURL');
-   }
-  }catch{}
+ const keep=async blob=>{
+  await cachePut('thumbs',key,{key,blob,time:Date.now()});thumbKeysDone?.add(key);trimThumbs();
+  if(page.coverThumbURL)return page.coverThumbURL;
+  const url=URL.createObjectURL(blob);activeURLs.add(url);
+  return keepThumb(page,url,'coverThumbURL');
+ };
+ if(!page.coverBroken&&!RASTER_COVER_RE.test(page.name||file.name||'')||typeof createImageBitmap!=='function')return rememberBlob(page,file);
+ const blob=await coverBlobFrom(file);
+ if(blob){if(page.rootHandle)page.file=null;return keep(blob)}
+ // Very long pages do not fit a bitmap but still show; anything else that fails is a dead file.
+ if(!page.coverBroken&&await showsAsLongPage(file))return rememberBlob(page,file);
+ page.coverBroken=true;
+ const cat=libraries[kind],book=cat.items.find(item=>item.pages?.[0]===page);
+ // Judged only when all its pages are known and could be read; otherwise the shelf asks again later.
+ let certain=Boolean(book)&&(!cat.loading||Boolean(cat.freshFolders?.has(book.folder)));
+ for(const other of coverCandidates(book)){
+  if(cat.mutating)throw new DOMException('整理檔案時暫停封面工作','AbortError');
+  let found=null;
+  try{found=await coverBlobFrom(await resolveFile(other))}catch{certain=false}
+  if(other.rootHandle&&!other.url)other.file=null;
+  if(found)return keep(found);
  }
- return rememberBlob(page,file);
+ if(certain)page.coverFailed=true;
+ throw Error('這本沒有可以當封面的圖片');
 }
-// One read gives both the picture and the length. The bundled decoder comes first: the web view
+// Null for a file that is not a picture. Saving on the page itself waits for an idle moment, up to a
+// second each, so a worker does it; the page only steps in when there is no worker.
+function pictureWorkerMain(){
+ self.onmessage=async({data:{id,file}})=>{
+  let bitmap=null;
+  try{bitmap=await createImageBitmap(file,{resizeWidth:420,resizeQuality:'medium'})}catch(error){self.postMessage({id,dead:true,name:error.name});return}
+  try{
+   const w=bitmap.width,h=Math.min(bitmap.height,Math.round(w*1.6)),canvas=new OffscreenCanvas(w,h);
+   canvas.getContext('2d').drawImage(bitmap,0,Math.floor((bitmap.height-h)/2),w,h,0,0,w,h);
+   self.postMessage({id,blob:await canvas.convertToBlob({type:'image/webp',quality:.78})});
+  }catch(error){self.postMessage({id,error:String(error?.message||error)})}finally{bitmap.close()}
+ };
+}
+let pictureWorker=null,pictureSerial=0;const pictureWaits=new Map();
+function dropPictureWorker(){pictureWorker?.terminate();pictureWorker=null;const waits=[...pictureWaits.values()];pictureWaits.clear();for(const wait of waits)wait({error:'解碼工作中斷'})}
+async function coverBlobFrom(file){
+ if(!file.size)return null;
+ if(typeof OffscreenCanvas!=='undefined'){
+  if(!pictureWorker){
+   const url=URL.createObjectURL(new Blob(['('+pictureWorkerMain+')()'],{type:'text/javascript'}));
+   pictureWorker=new Worker(url);URL.revokeObjectURL(url);
+   pictureWorker.onmessage=({data})=>{const wait=pictureWaits.get(data.id);pictureWaits.delete(data.id);wait?.(data)};
+   pictureWorker.onerror=dropPictureWorker;
+  }
+  const id=++pictureSerial,result=await new Promise(resolve=>{
+   const timer=setTimeout(()=>{if(pictureWaits.has(id))dropPictureWorker()},20000);
+   pictureWaits.set(id,data=>{clearTimeout(timer);resolve(data)});
+   pictureWorker.postMessage({id,file});
+  });
+  if(result.blob)return result.blob;
+  if(result.dead){
+   // A file the disk could not deliver is not a dead picture.
+   try{await file.slice(0,32<<20).arrayBuffer()}catch{throw Error('檔案暫時讀不到')}
+   return null;
+  }
+ }
+ try{return await createCoverThumbnailBlob(file)}catch{return null}
+}
+async function showsAsLongPage(file){
+ const url=URL.createObjectURL(file),img=new Image();
+ try{img.src=url;await img.decode();return Math.max(img.naturalWidth,img.naturalHeight)>8000}catch{return false}finally{URL.revokeObjectURL(url)}
+}
+// When the first page is dead: the next eight, then four spread over the rest.
+function coverCandidates(item){
+ const pages=item?.pages||[],list=pages.slice(1,9),rest=pages.slice(9);
+ for(let n=1;n<=4&&rest.length;n++){const page=rest[Math.floor(n*rest.length/5)];if(!list.includes(page))list.push(page)}
+ return list;
+}
+// A page opened in the reader lends its picture to the shelf, dead or not; never show the broken mark.
+document.addEventListener('error',event=>{
+ const img=event.target;if(img?.tagName!=='IMG'||!img.dataset.cover||img.src===placeholder)return;
+ const page=mediaRefs.get(img.dataset.cover);
+ if(page&&img.src===page.url)page.coverBroken=true;
+ if(page&&img.src===page.coverThumbURL)page.coverThumbURL=null;
+ img.src=placeholder;if(!page)return;
+ // Dropped from memory the first time; a damaged stored picture the second; after that nothing helps.
+ const errors=page.coverErrors=(page.coverErrors||0)+1,again=()=>{if(img.isConnected)ensureImageObserver().observe(img)};
+ if(errors>2){page.coverFailed=true;return}
+ if(errors<2||page.size==null){again();return}
+ const key='c|'+(libraries[state.kind].rootKey||'session')+'|'+page.path+'|'+page.size+'|'+page.mtime;
+ thumbKeysDone?.delete(key);cacheDelete('thumbs',key).then(again,again);
+},true);
+// The host hands over one compressed key frame; the web view decodes just that. It happens in a
+// worker: on the page itself, saving the picture waits for an idle moment, up to a second each.
+const DIRECT_COVER_RE=/\.(mp4|m4v|mov)$/i;
+function coverWorkerMain(){
+ self.onmessage=async({data:{id,cover}})=>{
+  let decoder=null,frame=null,failed=null,timer=0;
+  try{
+   decoder=new VideoDecoder({output:next=>{if(frame)next.close();else frame=next},error:error=>{failed=error}});
+   // A hardware session takes longer to set up than one frame takes to decode in software.
+   const config={codec:cover.codec,description:cover.config,optimizeForLatency:true},software={...config,hardwareAcceleration:'prefer-software'};
+   decoder.configure((await VideoDecoder.isConfigSupported(software)).supported?software:config);
+   decoder.decode(new EncodedVideoChunk({type:'key',timestamp:0,data:cover.data}));
+   await Promise.race([decoder.flush(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('解碼逾時')),4000)})]);
+   if(!frame)throw failed||Error('沒有畫面');
+   const width=Math.min(480,cover.width),height=Math.max(1,Math.round(width*cover.height/cover.width)),canvas=new OffscreenCanvas(width,height),pen=canvas.getContext('2d');
+   pen.imageSmoothingQuality='high';pen.drawImage(frame,0,0,width,height);
+   self.postMessage({id,blob:await canvas.convertToBlob({type:'image/jpeg',quality:.85})});
+  }catch(error){self.postMessage({id,error:String(error?.message||error)})}
+  finally{clearTimeout(timer);frame?.close();if(decoder&&decoder.state!=='closed')decoder.close()}
+ };
+}
+let coverWorker=null,coverSerial=0;const coverWaits=new Map();
+function dropCoverWorker(message){const waits=[...coverWaits.values()];coverWaits.clear();coverWorker?.terminate();coverWorker=null;for(const wait of waits)wait.reject(Error(message))}
+function decodeCover(cover,signal){return new Promise((resolve,reject)=>{
+ if(signal.aborted){reject(new DOMException('已取消封面工作','AbortError'));return}
+ if(!coverWorker){
+  const url=URL.createObjectURL(new Blob(['('+coverWorkerMain+')()'],{type:'text/javascript'}));
+  coverWorker=new Worker(url);URL.revokeObjectURL(url);
+  coverWorker.onmessage=({data})=>{const wait=coverWaits.get(data.id);coverWaits.delete(data.id);if(data.error)wait?.reject(Error(data.error));else wait?.resolve(data.blob)};
+  coverWorker.onerror=()=>dropCoverWorker('解碼工作中斷');
+ }
+ const id=++coverSerial,timer=setTimeout(()=>{if(coverWaits.has(id))dropCoverWorker('解碼逾時')},8000);
+ const stop=()=>done(reject,new DOMException('已取消封面工作','AbortError'));
+ const done=(finish,value)=>{clearTimeout(timer);coverWaits.delete(id);signal.removeEventListener('abort',stop);finish(value)};
+ signal.addEventListener('abort',stop,{once:true});
+ coverWaits.set(id,{resolve:blob=>done(resolve,blob),reject:error=>done(reject,error)});
+ coverWorker.postMessage({id,cover},[cover.data.buffer,cover.config.buffer]);
+})}
+// One read gives both the picture and the length. The bundled decoder comes before the web view's player: the web view
 // can take seconds on a large file and holds up every cover behind it.
-async function readVideoThumb(item,signal){
+const batchable=item=>Boolean(DIRECT_COVER_RE.test(item.path||item.name||'')&&(item.rootKey||item.sourcePath)&&item.size!=null&&item.mtime!=null&&window.nativeVideoCover&&window.VideoDecoder);
+async function readVideoThumb(item,signal,batched=false){
+ const direct=window.nativeVideoCover;
+ if(direct&&window.VideoDecoder&&DIRECT_COVER_RE.test(item.path||item.name||'')&&(item.rootKey||item.sourcePath)){
+  try{const cover=await direct(item,signal,batched);if(cover)return {blob:await decodeCover(cover,signal),seconds:cover.seconds}}
+  catch(error){if(error.name==='AbortError'||error.missing)throw error}
+ }
+ // Starting a decoder next to a playing video could cost it frames.
+ if(state.current?.type==='video')throw Object.assign(new DOMException('播放中不啟動解碼程式','AbortError'),{later:true});
  const native=window.nativeVideoThumb,nativeOnly=MPV_ONLY_RE.test(item.path||item.name||'');
  if(nativeOnly&&!native)throw Error('此編碼由相容核心播放，略過預覽擷取');
  if(native&&(nativeOnly||item.rootKey||item.sourcePath))try{return await native(item,signal)}catch(error){if(nativeOnly||error.name==='AbortError'||error.missing)throw error}
@@ -258,17 +413,19 @@ async function readVideoThumb(item,signal){
  return captureFrame(file,signal);
 }
 const thumbJobs=new Map();
-function holdThumbs(cat){if(state.current||cat.mutating)throw new DOMException('觀看或整理檔案時暫停封面工作','AbortError')}
-function makeVideoThumb(item,kind){
+function holdThumbs(cat,ahead){if(state.current&&!ahead||cat.mutating)throw new DOMException('觀看或整理檔案時暫停封面工作','AbortError')}
+// ahead: made by the background pass, which also works while something is open.
+// batched: read together with others, so it must not occupy a slot that a visible cover could use.
+function makeVideoThumb(item,kind,ahead=false,batched=false){
  // A rescan replaces the item objects, so work in progress is shared by key rather than by item.
  const job=item.size==null||item.mtime==null?item:thumbKeyOf(item,item,libraries[kind]);
- if(!thumbJobs.has(job))thumbJobs.set(job,withThumbCaptureSlot(async()=>{
-  holdThumbs(libraries[kind]);
+ if(!thumbJobs.has(job))thumbJobs.set(job,(batched?run=>run():withThumbCaptureSlot)(async()=>{
+  holdThumbs(libraries[kind],ahead);
   if(item.size==null||item.mtime==null){const file=await resolveFile(item);item.size=file.size;item.mtime=file.lastModified}
-  holdThumbs(libraries[kind]);
+  holdThumbs(libraries[kind],ahead);
   const cat=libraries[kind],key=thumbKeyOf(item,item,cat),controller=new AbortController();thumbAborts.add(controller);
   try{
-   const {blob,seconds}=await readVideoThumb(item,controller.signal);
+   const {blob,seconds}=await readVideoThumb(item,controller.signal,batched);
    cat.metrics.thumbnailReads=(cat.metrics.thumbnailReads||0)+1;
    setVideoLength(item,key,seconds);
    await cachePut('thumbs',key,{key,blob,time:Date.now()});thumbKeysDone?.add(key);
@@ -298,7 +455,7 @@ async function loadThumb(item,kind){
  if(item.thumbURL)return item.thumbURL;
  // Failures recorded before the bundled decoder could help are worth one more try.
  if(cached?.failed&&(cached.v===2||!window.nativeVideoThumb))throw Error('此編碼無法擷取封面');
- const blob=cached?.blob||await makeVideoThumb(item,kind);
+ const blob=cached?.blob||await makeVideoThumb(item,kind,false,batchable(item)&&'soon');
  if(item.thumbURL)return item.thumbURL;
  const url=URL.createObjectURL(blob);activeURLs.add(url);
  return keepThumb(item,url);
@@ -306,7 +463,13 @@ async function loadThumb(item,kind){
 
 /* Lengths live in one small table that is read once at start, so every card can show one at once. */
 const lengthTable=new Map(),LENGTH_LIMIT=20000;
-let lengthsReady=null,lengthsTimer=0,thumbKeysDone=null;
+let lengthsReady=null,lengthsTimer=0,thumbKeysDone=null,thumbKeysReady=null;
+function loadThumbKeys(){
+ return thumbKeysReady??=(async()=>{
+  const d=await db(),keys=d?await new Promise(resolve=>{const r=d.transaction('thumbs').objectStore('thumbs').getAllKeys();r.onsuccess=()=>resolve(r.result);r.onerror=()=>resolve([])}):[];
+  thumbKeysDone=new Set(keys);
+ })();
+}
 function loadLengths(){
  return lengthsReady??=cacheGet('indexes','lengths').then(saved=>{
   if(!Array.isArray(saved))return;
@@ -316,9 +479,39 @@ function loadLengths(){
  });
 }
 function saveLengths(){clearTimeout(lengthsTimer);lengthsTimer=0;return loadLengths().then(()=>cachePut('indexes','lengths',[...lengthTable]))}
+/* Lengths come from the file headers in batches, far ahead of the covers: first what is on screen,
+   then the whole library while nothing else is waiting for the disk. */
+let lengthsJob=null,lengthsSettled='';const lengthsTried=new Set();
+function lengthWanted(item,cat){
+ if(item?.type!=='video'||!DIRECT_COVER_RE.test(item.path||item.name||''))return false;
+ const key=thumbKeyOf(item,item,cat);return Boolean(key)&&!lengthTable.has(key)&&!lengthsTried.has(key);
+}
+function fillLengths(){return lengthsJob??=readLengths().finally(()=>{lengthsJob=null})}
+async function readLengths(){
+ const cat=libraries.video,token=cat.token,mayRun=()=>cat.token===token&&state.current?.type!=='video'&&!cat.mutating&&Boolean(cat.rootKey),stamp=()=>token+'|'+cat.version+'|'+cat.items.length;
+ if(lengthsSettled===stamp()||!window.nativeVideoLengths||!mayRun())return;
+ await loadLengths();
+ while(mayRun()){
+  const batch=new Set(),now=stamp(),idle=!fillWaits()&&!fillNear;
+  if(state.kind==='video'&&!state.current)for(const card of $('grid').querySelectorAll('[data-card-key]')){const item=findItemById(cat,card.dataset.cardKey);if(lengthWanted(item,cat))batch.add(item)}
+  if(!batch.size&&idle){
+   const own=state.kind==='video',at=state.offset||0;
+   for(const list of [own?shelfItems.slice(at):[],own?shelfItems.slice(0,at):[],cat.items]){for(const item of list){if(batch.size>=40)break;if(lengthWanted(item,cat)&&thumbKeysDone?.has(thumbKeyOf(item,item,cat)))batch.add(item)}if(batch.size>=40)break}
+  }
+  if(!batch.size){if(idle)lengthsSettled=now;return}
+  const rootKey=cat.rootKey;
+  const whole=await window.nativeVideoLengths([...batch].slice(0,60),rootKey,(item,seconds)=>{
+   const key=rootKey===cat.rootKey?thumbKeyOf(item,item,cat):null;if(!key)return;
+   // Remembered either way: the table holds a limited number, so a huge library must not go round in circles.
+   lengthsTried.add(key);if(seconds>0)setVideoLength(item,key,seconds);
+  });
+  if(!whole)return;
+ }
+}
 function setVideoLength(item,key,seconds){
  seconds=Number.isFinite(seconds)&&seconds>0&&seconds<360000?Math.floor(seconds):0;
- if(lengthTable.get(key)===seconds)return;
+ // A picture that could not be made says nothing about a length that is already known.
+ if(lengthTable.get(key)===seconds||!seconds&&lengthTable.get(key)>0)return;
  lengthTable.delete(key);lengthTable.set(key,seconds);
  while(lengthTable.size>LENGTH_LIMIT)lengthTable.delete(lengthTable.keys().next().value);
  if(!lengthsTimer)lengthsTimer=setTimeout(saveLengths,3000);
@@ -334,34 +527,132 @@ function paintVideoLength(item){
  if(node&&node.textContent!==text)node.textContent=text;
 }
 
-/* While the shelf is open and nothing is waiting, prepare the covers that are still missing,
-   one video at a time. Each is read once and then comes from the cache. */
-let fillTimer=0,fillBusy=false,fillStopped=0;
-const fillMayRun=cat=>state.kind==='video'&&!state.current&&cat.loaded&&!cat.loading&&!cat.mutating&&Boolean(cat.rootKey);
-function armFill(){if(fillBusy||!window.nativeVideoThumb||!fillMayRun(libraries.video))return;clearTimeout(fillTimer);fillTimer=setTimeout(runFill,1500)}
-async function runFill(){
- const cat=libraries.video,token=cat.token;
- if(fillBusy||fillStopped===token||!fillMayRun(cat))return;
- if(mediaQueue.length||mediaWorking){armFill();return}
- fillBusy=true;let again=false;
- try{
-  const d=await db();if(!d)return;
-  await loadLengths();
-  thumbKeysDone??=new Set(await new Promise(resolve=>{const r=d.transaction('thumbs').objectStore('thumbs').getAllKeys();r.onsuccess=()=>resolve(r.result);r.onerror=()=>resolve([])}));
-  const at=state.offset||0,order=new Set([...shelfItems.slice(at),...shelfItems.slice(0,at),...cat.items]);let fails=0;
-  for(const item of order){
-   if(item.type!=='video'||item.thumbFailed)continue;
-   const key=thumbKeyOf(item,item,cat);
-   if(!key||thumbKeysDone.has(key)&&lengthTable.has(key))continue;
-   if(!thumbKeysDone.has(key)&&thumbKeysDone.size>THUMB_LIMIT-1500)continue;
-   if(cat.token!==token||!fillMayRun(cat)||mediaQueue.length||mediaWorking){again=true;return}
-   if(findItemById(cat,item.id)!==item)continue;
-   try{await makeVideoThumb(item,'video');fails=0}
-   catch(error){if(error.name==='AbortError'){again=true;return}if(++fails>=3){fillStopped=token;return}}
-   await new Promise(resolve=>setTimeout(resolve,30));
-  }
- }finally{fillBusy=false;if(again)armFill()}
+/* Every cover is made before anyone looks for it. This starts with the program, does not care which
+   shelf is open, and works outward from what is on screen. Whatever is being waited for goes first. */
+let fillTimer=0,fillBusy=false,fillStopped='',fillSettled='',fillNear=false,fillHoldUntil=0;
+const FILL_NEAR=200,fillPause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const fillWaits=()=>mediaQueue.length>0||mediaWorking>0||activeCatalogue().loading&&!state.current||Object.values(libraries).some(cat=>cat.mutating)||readerBusy>0||stripLoading>0||performance.now()<fillHoldUntil;
+const fillMayRun=cat=>cat.loaded&&!cat.loading&&!cat.mutating&&Boolean(cat.rootKey);
+const fillStamp=cat=>cat.token+'|'+cat.version+'|'+cat.items.length;
+const coverPageOf=item=>item.type==='comic'?item.pages[0]:item;
+function coverMissing(item,cat){
+ const page=coverPageOf(item);if(!page||item.type==='novel'||page.thumbFailed||page.coverFailed)return false;
+ const key=thumbKeyOf(item,page,cat);if(!key)return false;
+ if(!thumbKeysDone.has(key))return thumbKeysDone.size<=THUMB_LIMIT-1500&&(item.type==='video'||RASTER_COVER_RE.test(page.name||''));
+ // A length alone comes from the header; only when that fails is the whole cover made again.
+ return item.type==='video'&&!lengthTable.has(key)&&(!batchable(item)||lengthsTried.has(key));
 }
+function armFill(){if(!fillBusy&&!fillTimer)fillTimer=setTimeout(()=>{fillTimer=0;runFill()},300)}
+const fillPending=kind=>{const cat=libraries[kind];return fillMayRun(cat)&&!fillSettled.includes(kind+fillStamp(cat)+';')&&fillStopped!==kind+cat.token};
+async function runFill(){
+ if(fillBusy||!window.nativeVideoThumb)return;
+ fillBusy=true;
+ try{
+  // On the comic shelf: what is near first, then all videos, then the remaining comics.
+  for(const [kind,nearOnly] of state.kind==='comic'?[['comic',true],['video'],['comic']]:[['video'],['comic']]){
+   const cat=libraries[kind];
+   if(kind!==state.kind)warmLibrary(kind);
+   if(!fillPending(kind))continue;
+   if(!await fillCovers(kind,cat,nearOnly))return;
+  }
+ }finally{fillBusy=false;fillNear=false}
+}
+// Resolves to true when nothing is left to do for this library.
+async function fillCovers(kind,cat,nearOnly=false){
+ const token=cat.token,shelf=state.kind,range=shelfRange,later=new Set(),playing=()=>state.current?.type==='video';
+ const alive=()=>cat.token===token&&fillMayRun(cat)&&state.kind===shelf&&(state.kind===kind||shelfRange===range)&&fillStopped!==kind+token
+  // The videos may finish being listed while the far comics are under way; they come first.
+  &&!(kind==='comic'&&!nearOnly&&shelf==='comic'&&fillPending('video'));
+ await loadThumbKeys();if(kind==='video')await loadLengths();
+ if(!alive())return false;
+ const stamp=fillStamp(cat),todo=new Set(cat.items.filter(item=>coverMissing(item,cat))),order=getSortedCatalogueItems(cat,cat.settings.sortMode||'name-asc');
+ // Lengths of videos whose covers exist: after what is near, before what is far.
+ const lengthsPending=()=>kind==='video'&&Boolean(window.nativeVideoLengths)&&lengthsSettled!==fillStamp(cat);
+ // Twelve failures in a row, in the order they were asked for, mean something is wrong with the disk.
+ let taken=0,lastGood=0,bad=[];
+ const settle=results=>{
+  for(const [turn,good] of results)if(good)lastGood=Math.max(lastGood,turn);
+  for(const [turn,good] of results)if(good===false)bad.push(turn);
+  bad=bad.filter(turn=>turn>lastGood);if(bad.length>=12)fillStopped=kind+token;
+ };
+ const usable=item=>todo.has(item)&&!(playing()&&(later.has(item)||kind==='video'&&!DIRECT_COVER_RE.test(item.path||item.name||'')));
+ const next=(fits=usable)=>{
+  const own=state.kind===kind&&shelfItems.length>0,list=own?shelfItems:order,at=own?Math.min(list.length-1,(state.offset||0)+20):0;
+  for(let d=0;d<list.length;d++){
+   if(fits(list[at+d]))return {item:list[at+d],far:d>FILL_NEAR};
+   if(d&&fits(list[at-d]))return {item:list[at-d],far:d>FILL_NEAR};
+   if(at+d>=list.length&&at-d<0)break;
+  }
+  for(const item of todo)if(fits(item))return {item,far:true};
+  return null;
+ };
+ const store=(item,blob)=>{if(!item.thumbURL&&findItemById(cat,item.id)===item){const url=URL.createObjectURL(blob);activeURLs.add(url);keepThumb(item,url)}};
+ const together=async first=>{
+  const batch=[];
+  for(let pick={item:first};pick&&batch.length<24;pick=next(item=>usable(item)&&batchable(item))){
+   const {item}=pick;todo.delete(item);
+   if(findItemById(cat,item.id)!==item||!coverMissing(item,cat))continue;
+   batch.push([++taken,item]);
+  }
+  settle(await Promise.all(batch.map(async([turn,item])=>{
+   try{store(item,await makeVideoThumb(item,kind,true,true));return [turn,true]}
+   catch(error){
+    if(error.name!=='AbortError')return [turn,false];
+    if(error.later)later.add(item);todo.add(item);await fillPause(200);return [turn];
+   }
+  })));
+ };
+ const work=async lane=>{
+  while((todo.size||lengthsPending())&&alive()){
+   if(fillWaits()){await fillPause(60);continue}
+   const pick=next();if(nearOnly&&pick?.far)return;
+   // Something is open: one at a time, and next to a playing video only now and then.
+   if(lane&&state.current&&pick){await fillPause(500);continue}
+   if((!pick||pick.far)&&!playing()&&lengthsPending()){
+    fillNear=false;await fillLengths();
+    // Where the header did not tell, the whole cover is made again.
+    for(const item of cat.items)if(coverMissing(item,cat))todo.add(item);
+    if(lengthsPending())await fillPause(300);
+    continue;
+   }
+   if(!pick){if(!playing())return;await fillPause(1500);continue}
+   if(kind==='video'){
+    fillNear=!pick.far;
+   }
+   if(kind==='video'&&!state.current&&batchable(pick.item)){if(!lane)await together(pick.item);else await fillPause(200);continue}
+   const {item}=pick;todo.delete(item);
+   if(findItemById(cat,item.id)!==item||!coverMissing(item,cat))continue;
+   const turn=++taken;
+   try{
+    if(kind==='comic'){
+     const page=item.pages[0];await loadComicCover(page,kind,true);
+    }else{
+     store(item,await makeVideoThumb(item,kind,true));
+    }
+    settle([[turn,true]]);
+   }catch(error){
+    if(error.name==='AbortError'){if(error.later)later.add(item);todo.add(item);await fillPause(200)}
+    else if(kind==='video')settle([[turn,false]]);
+   }
+   if(playing())await fillPause(1500);
+  }
+ };
+ await Promise.all(Array.from({length:ioSlots(2,4,kind)},(_,lane)=>work(lane)));
+ if(nearOnly&&alive())return true;
+ if(!alive()||todo.size||lengthsPending())return fillStopped===kind+token;
+ fillSettled=fillSettled.split(';').filter(part=>part&&!part.startsWith(kind)).concat(kind+stamp).join(';')+';';
+ return true;
+}
+// The program opens on the comics. Once those are in place the videos are listed as well, so that
+// their covers are ready by the time anyone turns to them.
+function lookAhead(){
+ const cat=libraries.video,shown=activeCatalogue();
+ if(window.chrome?.webview&&!cat.loaded&&cat.askedAt===undefined&&(!shown.loading||state.current)&&!mediaQueue.length&&!mediaWorking&&(shown.loaded||performance.now()>4000)){
+  cat.askedAt=performance.now();chrome.webview.postMessage({action:'restore-library',kind:'video'});
+ }
+ armFill();
+}
+setInterval(lookAhead,1000);
 function captureFrame(file,signal){return new Promise((resolve,reject)=>{let settled=false,element=document.createElement('video'),url=URL.createObjectURL(file),timer;const finish=(error,blob)=>{if(settled)return;settled=true;const seconds=element.duration;clearTimeout(timer);signal.removeEventListener('abort',abort);element.pause();element.removeAttribute('src');element.load();URL.revokeObjectURL(url);error?reject(error):resolve({blob,seconds})};const abort=()=>finish(new DOMException('已取消封面工作','AbortError'));signal.addEventListener('abort',abort,{once:true});element.preload='metadata';element.muted=true;element.playsInline=true;element.onloadedmetadata=()=>{element.currentTime=Math.min(5,Math.max(.05,(element.duration||1)*.05))};element.onseeked=()=>{try{let canvas=document.createElement('canvas');canvas.width=360;canvas.height=Math.min(720,Math.max(1,Math.round(360*element.videoHeight/element.videoWidth)));let ctx=canvas.getContext('2d');ctx.drawImage(element,0,0,canvas.width,canvas.height);canvas.toBlob(blob=>blob?finish(null,blob):finish(Error('無法擷取封面')),'image/jpeg',.72)}catch(error){finish(error)}};element.onerror=()=>finish(Error('此編碼無法擷取封面'));timer=setTimeout(()=>finish(Error('封面讀取逾時')),12000);element.src=url;});}
 function syncCatalogue(){const cat=activeCatalogue();state.items=cat.items;state.demo=cat.demo;state.loading=cat.loading;state.rootKey=cat.rootKey;$('rootName').textContent=cat.rootName;$('rootName').title=cat.rootPath||cat.rootName;$('stopScan').hidden=!cat.loading;if(cat.status){$('status').hidden=false;$('status').textContent=cat.status;$('status').classList.toggle('error',Boolean(cat.error))}else $('status').hidden=true;}
 function saveKindSettings(){const cat=activeCatalogue();cat.settings={cover:state.cover,hideControls:state.hideControls,drawerWidth:state.drawerWidth,drawerSide:state.drawerSide||'right',sortMode:state.sortMode||'name-asc',...(state.kind==='comic'?{single:state.single,width:state.width,singleZoom:state.singleZoom,readSpeed:state.readSpeed,spread:state.spread||1,rtl:Boolean(state.rtl)}:state.kind==='novel'?{novel:{...(state.novelPrefs||{})}}:{step:state.step,speed:state.speed,autoplay:state.autoplay,volume:state.volume??1})};}
@@ -370,9 +661,9 @@ function validVideoStep(n,fallback){
  return Number.isFinite(fallback)&&fallback>=.1&&fallback<=600?fallback:5;
 }
 function settingsSnapshot(){saveKindSettings();return {comic:libraries.comic.settings,video:libraries.video.settings,novel:libraries.novel.settings}}
-function activateKind(kind){saveKindSettings();stopViewer();switchCollectionLibrary(kind);state.kind=kind;let cat=activeCatalogue(),p=cat.settings;state.sortMode=p.sortMode||'name-asc';state.cover=p.cover??210;state.hideControls=p.hideControls??true;state.drawerWidth=p.drawerWidth??440;state.drawerSide=p.drawerSide||'right';if(kind==='comic'){state.single=p.single??true;state.width=p.width??700;state.singleZoom=p.singleZoom??1;state.readSpeed=p.readSpeed??90;state.spread=p.spread||1;state.rtl=Boolean(p.rtl)}else if(kind==='novel'){state.novelPrefs={...NOVEL_DEFAULTS,...(p.novel||{})}}else{state.volume=p.volume??1;state.step=validVideoStep(p.step,state.step);syncVideoStep();state.speed=p.speed??1;state.autoplay=p.autoplay??true}state.filter=cat.filter||'all';state.query=cat.query||'';state.limit=80;state.offset=cat.offset||0;$('search').value=state.query;syncCatalogue();cat.waiters.splice(0).forEach(resolve=>resolve());render();if(!cat.loaded&&window.chrome?.webview){window.restoreAsked=kind;chrome.webview.postMessage({action:'restore-library',kind})}persist();}
+function activateKind(kind){saveKindSettings();stopViewer();switchCollectionLibrary(kind);state.kind=kind;let cat=activeCatalogue(),p=cat.settings;state.sortMode=p.sortMode||'name-asc';state.cover=p.cover??210;state.hideControls=p.hideControls??true;state.drawerWidth=p.drawerWidth??440;state.drawerSide=p.drawerSide||'right';if(kind==='comic'){state.single=p.single??true;state.width=p.width??700;state.singleZoom=p.singleZoom??1;state.readSpeed=p.readSpeed??90;state.spread=p.spread||1;state.rtl=Boolean(p.rtl)}else if(kind==='novel'){state.novelPrefs={...NOVEL_DEFAULTS,...(p.novel||{})}}else{state.volume=p.volume??1;state.step=validVideoStep(p.step,state.step);syncVideoStep();state.speed=p.speed??1;state.autoplay=p.autoplay??true}state.filter=cat.filter||'all';state.query=cat.query||'';state.limit=80;state.offset=cat.offset||0;$('search').value=state.query;syncCatalogue();cat.waiters.splice(0).forEach(resolve=>resolve());render();if(!cat.loaded&&window.chrome?.webview&&!(performance.now()-cat.askedAt<3000)){window.restoreAsked=kind;chrome.webview.postMessage({action:'restore-library',kind})}persist();}
 function stopScan(kind=state.kind){window.stopNativeScan?.(kind);let cat=libraries[kind];cat.token++;cat.waiters.splice(0).forEach(resolve=>resolve());cat.loading=false;cat.status='已停止背景掃描；已找到的項目仍可使用。';if(state.kind===kind){syncCatalogue();if($('viewer').hidden)render();else shelfDirty=true}}
-async function activeScan(cat,token,descriptor){const folder=descriptor.directoryDone?.replace(/\/$/,'')||(descriptor.path||'').split('/').slice(0,-1).join('/');while(cat.token===token&&(cat.mutating||state.kind!==cat.kind||(state.current&&state.current.folder!==folder&&cat.freshFolders?.has(state.current.folder))))await new Promise(resolve=>cat.waiters.push(resolve));return cat.token===token}
+async function activeScan(cat,token,descriptor){const folder=descriptor.directoryDone?.replace(/\/$/,'')||(descriptor.path||'').split('/').slice(0,-1).join('/');while(cat.token===token&&(cat.mutating||state.kind!==cat.kind&&cat.kind!=='video'||(state.current&&state.current.folder!==folder&&cat.freshFolders?.has(state.current.folder))))await new Promise(resolve=>cat.waiters.push(resolve));return cat.token===token}
 function refreshCurrentBook(item){const current=state.current;if(current?.type!=='comic'||current.id!==item.id||current===item)return;const path=current.pages[state.page]?.path;state.current=item;pageRange=null;pageRangeBook=null;const index=item.pages.findIndex(page=>page.path===path);state.page=index>=0?index:Math.min(state.page,item.pages.length-1);cancelReaderPreload();renderPages();}
 function sortBook(item){const page=state.current===item?item.pages[state.page]:null;item.pages.sort((a,b)=>nat.compare(a.name,b.name));if(page)state.page=item.pages.indexOf(page)}
 function pruneCoverFolders(items){const parents=new Set();for(const item of items){let folder=item.folder;while(folder?.includes('/')){folder=folder.slice(0,folder.lastIndexOf('/'));parents.add(folder)}}return items.filter(item=>!(item.type==='comic'&&parents.has(item.folder)&&item.pages.length&&item.pages.every(page=>/^cover\.[^.]+$/i.test((page.name||page.entryName||'').split('/').pop()))))}
