@@ -24,7 +24,7 @@ Turn single pages or scroll continuously, zoom freely, or switch on auto-reading
 
 ### Videos
 
-Your videos get a cover wall too. MP4, MKV, AVI and TS all play in the same window — no second player needed.
+Your videos get a cover wall too, with the length shown on each one. MP4, MKV, AVI and TS all play in the same window — no second player needed.
 
 ![Video library](docs/video_en.jpg)
 
@@ -43,6 +43,9 @@ Four backgrounds, three typefaces. Adjust font size, line height and page width 
 - **Resume**: every title remembers where you stopped, with progress shown on its cover.
 - **A reading page you can shape**: font size, line height, page width, typeface, background, vertical text and auto-scroll.
 - **Two ways to read comics**: single page or continuous scroll, with zoom and auto-reading.
+- **No black flash between titles**: the next page, book or video is prepared in the background and swapped in only once it can be shown.
+- **New layout (optional)**: click 新介面 at the top right to try it. Sort, favorite and mark titles for archiving or deletion while you watch, and read comics one to three pages at a time or right to left. Click 原介面 to switch back at any time.
+- **Daily backup**: progress, favorites, groups and settings are backed up once a day when they change. The last seven are kept and can be restored in Settings.
 - **Plays what you have**: MKV, AVI, TS and other videos play right in the main window.
 - **Smooth playback**: on by default; matches video playback to your screen's refresh rate so motion stays even. Turn it off in Settings or with S.
 - **One-click archive**: move finished titles to an archive folder you choose; files with the same name are never overwritten.
@@ -75,6 +78,19 @@ Four backgrounds, three typefaces. Adjust font size, line height and page width 
 | S | Toggle smooth video playback |
 | Enter, F11 | Fullscreen |
 | Esc, mouse back button | Back to the library |
+
+### New layout shortcuts
+
+| Key | Action |
+|---|---|
+| Just type | Search the shelf; also accepts `沒看過` (unread), `看一半` (in progress), `收藏` (favorites) and `#group` |
+| 1–9 | Add to / remove from a group |
+| F | Favorite |
+| X, Delete | Mark for archiving / deletion; files move only after you click 套用 (Apply) |
+| Z | Undo the last grouping, favorite or mark |
+| D, R, O | Comics: 1 / 2 / 3 pages at once, right to left, shift by one page |
+| P | Hide / show the side panel |
+| F9 | Pause at once and cover the screen |
 
 ### Novel shortcuts
 

@@ -1,12 +1,15 @@
 // Large libraries: filename discovery, independent catalogues, and on-demand media IO.
 function catalogue(kind){return {kind,items:[],byId:new Map(),version:0,rootName:kind==='comic'?'我的書庫':kind==='novel'?'我的小說':'我的片庫',rootPath:'',rootKey:'',loaded:false,demo:false,loading:false,token:0,waiters:[],metrics:{},settings:{},_sortCache:null,_scopeVersion:-1}}
 const libraries={comic:catalogue('comic'),video:catalogue('video'),novel:catalogue('novel')};
-let mediaSerial=0,mediaRefs=new Map(),imageObserver=null,mediaQueue=[],mediaWorking=0,thumbWorking=false,thumbCaptureBusy=false,thumbCaptureWaiters=[],thumbWritesSinceTrim=0,thumbAbort=null,folderLimit=80,dbPromise=null,shelfDirty=false,foldersDirty=false,progressVersion=0;
+let mediaSerial=0,mediaRefs=new Map(),imageObserver=null,mediaQueue=[],mediaWorking=0,thumbWorking=false,thumbCaptureBusy=0,thumbCaptureWaiters=[],thumbWritesSinceTrim=0,thumbAborts=new Set(),folderLimit=80,dbPromise=null,shelfDirty=false,foldersDirty=false,progressVersion=0;
 const placeholder='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="3" height="4"><rect width="3" height="4" fill="#27272b"/></svg>');
 const MPV_ONLY_RE=/\.(avi|mkv|ts|m2ts|mts|wmv|flv|vob|mpg|mpeg)$/i;
 const RASTER_COVER_RE=/\.(jpe?g|png|webp|avif|bmp)$/i;
 const GENERIC_CHAPTER_RE=/^(?:第\s*[0-9０-９〇零一二三四五六七八九十百千兩两]+\s*[話话回章卷集部]|(?:chapter|ch|episode|ep|vol|volume)[ ._-]*\d+)$/i;
 const blobLRU=new Map(),thumbLRU=new Map();
+// Spinning disks lose far more to seeking than they gain from parallel reads.
+function ioSlots(rotational,solid,kind=state.kind){return libraries[kind].rotational===false?solid:rotational}
+const THUMB_LIMIT=12000,THUMB_MEMORY=1600;
 
 function prepareItem(item){
  if(!item)return item;
@@ -29,7 +32,7 @@ function keepThumb(target,url,field='thumbURL'){
  target[field]=url;
  thumbLRU.delete(target);
  thumbLRU.set(target,{url,field});
- while(thumbLRU.size>320){
+ while(thumbLRU.size>THUMB_MEMORY){
   const [old,entry]=thumbLRU.entries().next().value;
   thumbLRU.delete(old);
   URL.revokeObjectURL(entry.url);
@@ -43,14 +46,14 @@ function freshMetrics(){return {started:performance.now(),firstItemsMs:null,name
 function db(){if(!dbPromise)dbPromise=new Promise(resolve=>{try{let request=indexedDB.open('local-player-library-v2',1);request.onupgradeneeded=()=>{let d=request.result;d.createObjectStore('indexes');const thumbs=d.createObjectStore('thumbs',{keyPath:'key'});thumbs.createIndex('time','time')};request.onsuccess=()=>resolve(request.result);request.onerror=()=>resolve(null)}catch{resolve(null)}});return dbPromise}
 async function cacheGet(store,key){let d=await db();if(!d)return null;return new Promise(resolve=>{try{let r=d.transaction(store).objectStore(store).get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>resolve(null)}catch{resolve(null)}})}
 async function cachePut(store,key,value){let d=await db();if(!d)return;await new Promise(resolve=>{try{let t=d.transaction(store,'readwrite');if(store==='thumbs')t.objectStore(store).put(value);else t.objectStore(store).put(value,key);t.oncomplete=t.onerror=t.onabort=resolve}catch{resolve()}})}
-async function trimThumbs(force=false){if(!force&&++thumbWritesSinceTrim<50)return;thumbWritesSinceTrim=0;let d=await db();if(!d)return;let t=d.transaction('thumbs','readwrite'),s=t.objectStore('thumbs'),count=s.count();count.onsuccess=()=>{let remove=count.result-1200;if(remove<=200)return;let cursor=s.index('time').openCursor();cursor.onsuccess=()=>{let c=cursor.result;if(c&&remove-->0){c.delete();c.continue()}}}}
+async function trimThumbs(force=false){if(!force&&++thumbWritesSinceTrim<200)return;thumbWritesSinceTrim=0;let d=await db();if(!d)return;let t=d.transaction('thumbs','readwrite'),s=t.objectStore('thumbs'),count=s.count();count.onsuccess=()=>{let remove=count.result-THUMB_LIMIT;if(remove<=200)return;let cursor=s.index('time').openCursor();cursor.onsuccess=()=>{let c=cursor.result;if(c&&remove-->0){c.delete();c.continue()}}}}
 function isProtectedBlob(page){
  if(!state.current)return false;
  if(page===state.current)return true;
  if(state.current.type==='comic'&&page.ownerId===state.current.id){
   const pages=state.current.pages;
   if(state.single){
-   for(let i=Math.max(0,state.page-2);i<=Math.min(pages.length-1,state.page+2);i++)if(pages[i]===page)return true;
+   for(let i=Math.max(0,state.page-6);i<=Math.min(pages.length-1,state.page+9);i++)if(pages[i]===page)return true;
    return false;
   }
   if(pageRange){
@@ -80,10 +83,12 @@ function picture(page,alt,classes='',isCover=false){
  const attr=isCover?`data-cover="${page.mediaId}"`:`data-media="${page.mediaId}"`;
  return `<img class="${classes}" ${attr} src="${src}" alt="${escapeHTML(alt)}" decoding="async">`;
 }
+function videoPlace(item){return item.folder+(state.progress[item.id]?' · 已有進度':'')}
+function videoMeta(item){const place=escapeHTML(videoPlace(item));return `<span class="book-place" title="${place}">${place}</span><span class="video-length">${videoLengthText(item)}</span>`}
 function videoCover(item){if(!item.mediaId)item.mediaId='media'+(++mediaSerial);mediaRefs.set(item.mediaId,item);return `<span class="video-placeholder">${icon('film')}<span class="thumb-status">${item.thumbFailed?'無法擷取預覽':'預覽依需要載入'}</span><span>${escapeHTML((item.name||item.file?.name||'VIDEO').split('.').pop().toUpperCase())}</span></span><img class="video-thumb ${item.thumbURL?'ready':''}" data-video="${item.mediaId}" src="${item.thumbURL||placeholder}" alt="" decoding="async">`}
-function abortThumbs(){if(thumbAbort)thumbAbort.abort();}
+function abortThumbs(){window.cancelNativeThumbs?.();for(const controller of thumbAborts)controller.abort();thumbAborts.clear();}
 function clearMedia(){
- abortThumbs();mediaQueue=[];mediaRefs.clear();imageObserver?.disconnect();imageObserver=null;
+ abortThumbs();emptyReaderPool();shelfWarmToken++;mediaQueue=[];mediaRefs.clear();imageObserver?.disconnect();imageObserver=null;
  const remove=page=>{
   for(const field of ['url','thumbURL','coverThumbURL']){
    const url=page[field];
@@ -96,61 +101,99 @@ function clearMedia(){
  for(const [old,entry]of thumbLRU){URL.revokeObjectURL(entry.url);activeURLs.delete(entry.url);if(old[entry.field]===entry.url)old[entry.field]=null}
  thumbLRU.clear();
 }
-let viewerMediaWorking=0;const pendingMedia=new WeakSet();
+const pendingMedia=new WeakSet();
 function ensureImageObserver(){
  if(!imageObserver){
   imageObserver=new IntersectionObserver(entries=>{
    let queued=false;
    for(const event of entries){if(!event.isIntersecting)continue;imageObserver.unobserve(event.target);queueMedia(event.target);queued=true}
    if(queued)pumpMedia();
-  },{rootMargin:'320px'});
+  },{rootMargin:'150% 0px'});
  }
  return imageObserver;
 }
 function queueMedia(img){
  if(pendingMedia.has(img)||window.__libraryMetadataTest)return;
- const viewer=img.classList.contains('page');
- if(state.current&&!viewer)return;
+ if(state.current)return;
  const refId=img.dataset.media||img.dataset.cover||img.dataset.video||img.dataset.novel;
- const job={img,page:mediaRefs.get(refId),thumb:Boolean(img.dataset.video),novel:Boolean(img.dataset.novel),cover:Boolean(img.dataset.cover),cat:state.kind,viewer};
+ const job={img,page:mediaRefs.get(refId),thumb:Boolean(img.dataset.video),novel:Boolean(img.dataset.novel),cover:Boolean(img.dataset.cover),cat:state.kind};
  pendingMedia.add(img);
- viewer?mediaQueue.unshift(job):mediaQueue.push(job);
+ mediaQueue.push(job);
+ peekThumb(job);
+}
+// Covers that are already in the cache never wait behind covers that need the media disk.
+async function peekThumb(job){
+ const page=job.page,cat=libraries[job.cat],field=job.cover?'coverThumbURL':'thumbURL';
+ const key=!page||!(job.thumb||job.cover)||page[field]?null:page.size==null||page.mtime==null?null:job.cover?'c|'+(cat.rootKey||'session')+'|'+page.path+'|'+page.size+'|'+page.mtime:thumbKeyOf(page,page,cat);
+ const cached=key&&await cacheGet('thumbs',key);
+ job.checked=true;
+ if(!mediaQueue.includes(job))return;
+ if(cached?.blob&&job.img.isConnected){
+  if(!page[field]){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);keepThumb(page,url,field)}
+  job.img.src=page[field];if(job.thumb)job.img.classList.add('ready');
+  mediaQueue.splice(mediaQueue.indexOf(job),1);pendingMedia.delete(job.img);
+ }
+ if(key)pumpMedia();
 }
 function hydrateMedia(root=document){
  const observer=ensureImageObserver();
  root.querySelectorAll('img[data-media],img[data-cover],img[data-video],img[data-novel]').forEach(img=>{
-  const viewer=img.classList.contains('page');
-  if(viewer&&!img._viewerWired){
-   img._viewerWired=true;
-   img.fetchPriority='high';
-   img.onload=()=>{if(state.single&&img.src!==placeholder){applySingleZoom();scheduleReaderPreload()}};
-   if(img.complete&&img.naturalWidth&&state.single&&img.src!==placeholder){applySingleZoom();scheduleReaderPreload()}
-  }
+  if(img.classList.contains('page'))return;
   const needsLoad=img.dataset.novel?(!img.classList.contains('ready')&&novelHasCover(mediaRefs.get(img.dataset.novel))):img.dataset.video?(!img.classList.contains('ready')&&!mediaRefs.get(img.dataset.video)?.thumbFailed):(img.src===placeholder);
-  if(needsLoad){if(viewer&&state.single)queueMedia(img);else observer.observe(img)}
+  if(needsLoad)observer.observe(img);
  });
  pumpMedia();
 }
 async function withThumbCaptureSlot(fn){
- while(thumbCaptureBusy)await new Promise(resolve=>thumbCaptureWaiters.push(resolve));
- thumbCaptureBusy=true;thumbWorking=true;
- try{return await fn()}finally{thumbCaptureBusy=false;thumbWorking=false;const next=thumbCaptureWaiters.shift();if(next)next()}
+ while(thumbCaptureBusy>=ioSlots(2,4))await new Promise(resolve=>thumbCaptureWaiters.push(resolve));
+ thumbCaptureBusy++;thumbWorking=true;
+ try{return await fn()}finally{thumbCaptureBusy--;thumbWorking=thumbCaptureBusy>0;const next=thumbCaptureWaiters.shift();if(next)next()}
 }
 function pumpMedia(){
- for(let index=0;index<mediaQueue.length;){
-  const job=mediaQueue[index];
-  if(!job.img.isConnected||!job.page||(state.current&&!job.viewer)){mediaQueue.splice(index,1);pendingMedia.delete(job.img);continue}
-  if(job.viewer?viewerMediaWorking>=2:mediaWorking>=6){index++;continue}
-  mediaQueue.splice(index,1);
-  job.viewer?viewerMediaWorking++:mediaWorking++;
+ mediaQueue=mediaQueue.filter(job=>{const keep=job.img.isConnected&&job.page&&!state.current;if(!keep)pendingMedia.delete(job.img);return keep});
+ if(activeCatalogue().mutating)return;
+ const slots=ioSlots(2,6);
+ if(!mediaQueue.length&&!mediaWorking)armFill();
+ if(!mediaQueue.length||mediaWorking>=slots)return;
+ // What is on screen now comes first, then whatever is nearest to it.
+ const middle=innerHeight/2;
+ for(const job of mediaQueue){const box=job.img.getBoundingClientRect(),y=(box.top+box.bottom)/2;job.distance=box.bottom>0&&box.top<innerHeight?-1:Math.abs(y-middle)}
+ mediaQueue.sort((a,b)=>a.distance-b.distance);
+ while(mediaWorking<slots){
+  const at=mediaQueue.findIndex(job=>job.checked);if(at<0)break;
+  const [job]=mediaQueue.splice(at,1);
+  mediaWorking++;
   const task=job.thumb?loadThumb(job.page,job.cat):job.novel?loadNovelCover(job.page,job.cat):(job.cover?loadComicCover(job.page,job.cat):resolveFile(job.page).then(file=>rememberBlob(job.page,file)));
   task.then(url=>{if(!job.img.isConnected)return;job.img.src=url;if(job.thumb||job.novel)job.img.classList.add('ready')}).catch(error=>{
    if(error.name==='AbortError')return;
    if(job.novel){job.page.coverFailed=true;return}
+   if(error.missing){job.img.parentElement?.querySelector('.thumb-status')?.replaceChildren('找不到影片檔');return}
    if(job.thumb){job.page.thumbFailed=true;job.page.thumbError=error.message;job.img.parentElement?.querySelector('.thumb-status')?.replaceChildren('無法擷取預覽')}
-   else if(job.viewer&&job.img.isConnected)announce('圖片讀取失敗：'+job.page.name+'（'+error.message+'）');
-  }).finally(()=>{pendingMedia.delete(job.img);job.viewer?viewerMediaWorking--:mediaWorking--;pumpMedia()});
+  }).finally(()=>{pendingMedia.delete(job.img);mediaWorking--;pumpMedia()});
  }
+}
+// Further ahead than the queue reaches, fetch only covers that already exist in the
+// thumbnail cache (program folder). This never touches the media disk.
+let shelfWarmToken=0,shelfWarmBusy=false,shelfWarmNext=null;
+const thumbKeyOf=(item,page,cat)=>page.size==null||page.mtime==null?null:item.type==='comic'?'c|'+(cat.rootKey||'session')+'|'+page.path+'|'+page.size+'|'+page.mtime:(cat.rootKey||(item.sourcePath?'session:'+item.sourcePath:'session'))+'|'+item.id+'|'+page.size+'|'+page.mtime;
+function warmShelf(items){shelfWarmNext=items;if(!shelfWarmBusy)runShelfWarm()}
+async function runShelfWarm(){
+ shelfWarmBusy=true;
+ try{
+  while(shelfWarmNext){
+   const items=shelfWarmNext,token=shelfWarmToken,cat=activeCatalogue();shelfWarmNext=null;
+   for(let at=0;at<items.length&&!shelfWarmNext&&token===shelfWarmToken&&!state.current;at+=12){
+    await Promise.all(items.slice(at,at+12).map(async item=>{
+     if(item.type==='novel')return;
+     const page=item.type==='comic'?item.pages[0]:item,field=item.type==='comic'?'coverThumbURL':'thumbURL',key=page&&!page[field]&&!page.url&&thumbKeyOf(item,page,cat);
+     if(!key)return;
+     const cached=await cacheGet('thumbs',key);
+     if(!cached?.blob||token!==shelfWarmToken||page[field])return;
+     const url=URL.createObjectURL(cached.blob);activeURLs.add(url);keepThumb(page,url,field);
+    }));
+   }
+  }
+ }finally{shelfWarmBusy=false}
 }
 async function createCoverThumbnailBlob(file){
  const bitmap=await createImageBitmap(file,{resizeWidth:420,resizeQuality:'medium'});
@@ -182,8 +225,9 @@ async function loadComicCover(page,kind){
   if(cached?.blob){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);return keepThumb(page,url,'coverThumbURL')}
  }
  const file=await resolveFile(page);
- page.size=file.size;page.mtime=file.lastModified;
- const key='c|'+rootKey+'|'+page.path+'|'+file.size+'|'+file.lastModified;
+ // Keep the listing's timestamp when there is one, so the next session finds this entry.
+ if(!hasMeta){page.size=file.size;page.mtime=file.lastModified}
+ const key='c|'+rootKey+'|'+page.path+'|'+page.size+'|'+page.mtime;
  if(!hasMeta){
   const cached=await cacheGet('thumbs',key);
   if(cached?.blob){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);return keepThumb(page,url,'coverThumbURL')}
@@ -203,51 +247,130 @@ async function loadComicCover(page,kind){
  }
  return rememberBlob(page,file);
 }
+// One read gives both the picture and the length. The bundled decoder comes first: the web view
+// can take seconds on a large file and holds up every cover behind it.
+async function readVideoThumb(item,signal){
+ const native=window.nativeVideoThumb,nativeOnly=MPV_ONLY_RE.test(item.path||item.name||'');
+ if(nativeOnly&&!native)throw Error('此編碼由相容核心播放，略過預覽擷取');
+ if(native&&(nativeOnly||item.rootKey||item.sourcePath))try{return await native(item,signal)}catch(error){if(nativeOnly||error.name==='AbortError'||error.missing)throw error}
+ const file=await resolveFile(item);
+ if(signal.aborted)throw new DOMException('已取消封面工作','AbortError');
+ return captureFrame(file,signal);
+}
+const thumbJobs=new Map();
+function holdThumbs(cat){if(state.current||cat.mutating)throw new DOMException('觀看或整理檔案時暫停封面工作','AbortError')}
+function makeVideoThumb(item,kind){
+ // A rescan replaces the item objects, so work in progress is shared by key rather than by item.
+ const job=item.size==null||item.mtime==null?item:thumbKeyOf(item,item,libraries[kind]);
+ if(!thumbJobs.has(job))thumbJobs.set(job,withThumbCaptureSlot(async()=>{
+  holdThumbs(libraries[kind]);
+  if(item.size==null||item.mtime==null){const file=await resolveFile(item);item.size=file.size;item.mtime=file.lastModified}
+  holdThumbs(libraries[kind]);
+  const cat=libraries[kind],key=thumbKeyOf(item,item,cat),controller=new AbortController();thumbAborts.add(controller);
+  try{
+   const {blob,seconds}=await readVideoThumb(item,controller.signal);
+   cat.metrics.thumbnailReads=(cat.metrics.thumbnailReads||0)+1;
+   setVideoLength(item,key,seconds);
+   await cachePut('thumbs',key,{key,blob,time:Date.now()});thumbKeysDone?.add(key);
+   trimThumbs();
+   return blob;
+  }catch(error){
+   // A file that is not there right now, such as an unplugged disk, says nothing about the video.
+   if(error.name!=='AbortError'&&!error.missing&&!controller.signal.aborted){
+    setVideoLength(item,key,0);
+    // The cover may be fine already: only its length was missing.
+    const kept=(await cacheGet('thumbs',key))?.blob;if(kept)return kept;
+    await cachePut('thumbs',key,{key,failed:true,...(window.nativeVideoThumb?{v:2}:{}),time:Date.now()});thumbKeysDone?.add(key);
+   }
+   throw error;
+  }finally{thumbAborts.delete(controller)}
+ }).finally(()=>thumbJobs.delete(job)));
+ return thumbJobs.get(job);
+}
 async function loadThumb(item,kind){
  if(item.thumbURL)return item.thumbURL;
  if(item.thumbFailed)throw Error(item.thumbError||'此編碼無法擷取封面');
- if(MPV_ONLY_RE.test(item.path||item.name||''))throw Error('此編碼由相容核心播放，略過預覽擷取');
- const rootKey=libraries[kind].rootKey||'session';
- const hasMeta=item.size!=null&&item.mtime!=null;
- if(hasMeta){
-  const fastKey=rootKey+'|'+item.id+'|'+item.size+'|'+item.mtime;
-  const cached=await cacheGet('thumbs',fastKey);
-  if(cached?.blob){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);return keepThumb(item,url)}
-  if(cached?.failed)throw Error('此編碼無法擷取封面');
- }
- return withThumbCaptureSlot(async()=>{
-  if(item.thumbURL)return item.thumbURL;
-  if(state.current)throw new DOMException('觀看中暫停封面工作','AbortError');
-  const file=await resolveFile(item);
-  item.size=file.size;item.mtime=file.lastModified;
-  const key=rootKey+'|'+item.id+'|'+file.size+'|'+file.lastModified;
-  if(!hasMeta){
-   const cached=await cacheGet('thumbs',key);
-   if(cached?.blob){const url=URL.createObjectURL(cached.blob);activeURLs.add(url);return keepThumb(item,url)}
-   if(cached?.failed)throw Error('此編碼無法擷取封面');
-  }
-  if(state.current)throw new DOMException('觀看中暫停封面工作','AbortError');
-  const controller=new AbortController();thumbAbort=controller;
-  try{
-   const blob=await captureFrame(file,controller.signal);
-   if(thumbAbort===controller)thumbAbort=null;
-   libraries[kind].metrics.thumbnailReads=(libraries[kind].metrics.thumbnailReads||0)+1;
-   await cachePut('thumbs',key,{key,blob,time:Date.now()});
-   trimThumbs();
-   const url=URL.createObjectURL(blob);activeURLs.add(url);
-   return keepThumb(item,url);
-  }catch(error){
-   if(thumbAbort===controller)thumbAbort=null;
-   if(error.name!=='AbortError'){await cachePut('thumbs',key,{key,failed:true,time:Date.now()})}
-   throw error;
-  }
+ if(item.size==null||item.mtime==null){const file=await resolveFile(item);item.size=file.size;item.mtime=file.lastModified}
+ const key=thumbKeyOf(item,item,libraries[kind]);await loadLengths();paintVideoLength(item);
+ const cached=await cacheGet('thumbs',key);
+ // Loose files are not covered by the background pass, so a missing length is read here.
+ if(cached?.blob&&!lengthTable.has(key)&&!libraries[kind].rootKey)makeVideoThumb(item,kind).catch(()=>{});
+ if(item.thumbURL)return item.thumbURL;
+ // Failures recorded before the bundled decoder could help are worth one more try.
+ if(cached?.failed&&(cached.v===2||!window.nativeVideoThumb))throw Error('此編碼無法擷取封面');
+ const blob=cached?.blob||await makeVideoThumb(item,kind);
+ if(item.thumbURL)return item.thumbURL;
+ const url=URL.createObjectURL(blob);activeURLs.add(url);
+ return keepThumb(item,url);
+}
+
+/* Lengths live in one small table that is read once at start, so every card can show one at once. */
+const lengthTable=new Map(),LENGTH_LIMIT=20000;
+let lengthsReady=null,lengthsTimer=0,thumbKeysDone=null;
+function loadLengths(){
+ return lengthsReady??=cacheGet('indexes','lengths').then(saved=>{
+  if(!Array.isArray(saved))return;
+  const fresh=[...lengthTable];lengthTable.clear();
+  for(const [key,seconds]of [...saved,...fresh])lengthTable.set(key,seconds);
+  if(state.kind==='video')for(const item of shelfItems.slice(state.offset||0,(state.offset||0)+300))paintVideoLength(item);
  });
 }
-function captureFrame(file,signal){return new Promise((resolve,reject)=>{let settled=false,element=document.createElement('video'),url=URL.createObjectURL(file),timer;const finish=(error,blob)=>{if(settled)return;settled=true;clearTimeout(timer);signal.removeEventListener('abort',abort);element.pause();element.removeAttribute('src');element.load();URL.revokeObjectURL(url);error?reject(error):resolve(blob)};const abort=()=>finish(new DOMException('已取消封面工作','AbortError'));signal.addEventListener('abort',abort,{once:true});element.preload='metadata';element.muted=true;element.playsInline=true;element.onloadedmetadata=()=>{element.currentTime=Math.min(5,Math.max(.05,(element.duration||1)*.05))};element.onseeked=()=>{try{let canvas=document.createElement('canvas');canvas.width=360;canvas.height=Math.min(720,Math.max(1,Math.round(360*element.videoHeight/element.videoWidth)));let ctx=canvas.getContext('2d');ctx.drawImage(element,0,0,canvas.width,canvas.height);canvas.toBlob(blob=>blob?finish(null,blob):finish(Error('無法擷取封面')),'image/jpeg',.72)}catch(error){finish(error)}};element.onerror=()=>finish(Error('此編碼無法擷取封面'));timer=setTimeout(()=>finish(Error('封面讀取逾時')),12000);element.src=url;});}
+function saveLengths(){clearTimeout(lengthsTimer);lengthsTimer=0;return loadLengths().then(()=>cachePut('indexes','lengths',[...lengthTable]))}
+function setVideoLength(item,key,seconds){
+ seconds=Number.isFinite(seconds)&&seconds>0&&seconds<360000?Math.floor(seconds):0;
+ if(lengthTable.get(key)===seconds)return;
+ lengthTable.delete(key);lengthTable.set(key,seconds);
+ while(lengthTable.size>LENGTH_LIMIT)lengthTable.delete(lengthTable.keys().next().value);
+ if(!lengthsTimer)lengthsTimer=setTimeout(saveLengths,3000);
+ paintVideoLength(item);
+}
+function videoLengthText(item){
+ const n=lengthTable.get(thumbKeyOf(item,item,libraries.video));if(!n)return '';
+ const h=Math.floor(n/3600),m=Math.floor(n/60)%60,s=String(n%60).padStart(2,'0');
+ return h?h+':'+String(m).padStart(2,'0')+':'+s:m+':'+s;
+}
+function paintVideoLength(item){
+ const node=$('grid').querySelector('[data-card-key="'+CSS.escape(item.id)+'"] .video-length'),text=videoLengthText(item);
+ if(node&&node.textContent!==text)node.textContent=text;
+}
+
+/* While the shelf is open and nothing is waiting, prepare the covers that are still missing,
+   one video at a time. Each is read once and then comes from the cache. */
+let fillTimer=0,fillBusy=false,fillStopped=0;
+const fillMayRun=cat=>state.kind==='video'&&!state.current&&cat.loaded&&!cat.loading&&!cat.mutating&&Boolean(cat.rootKey);
+function armFill(){if(fillBusy||!window.nativeVideoThumb||!fillMayRun(libraries.video))return;clearTimeout(fillTimer);fillTimer=setTimeout(runFill,1500)}
+async function runFill(){
+ const cat=libraries.video,token=cat.token;
+ if(fillBusy||fillStopped===token||!fillMayRun(cat))return;
+ if(mediaQueue.length||mediaWorking){armFill();return}
+ fillBusy=true;let again=false;
+ try{
+  const d=await db();if(!d)return;
+  await loadLengths();
+  thumbKeysDone??=new Set(await new Promise(resolve=>{const r=d.transaction('thumbs').objectStore('thumbs').getAllKeys();r.onsuccess=()=>resolve(r.result);r.onerror=()=>resolve([])}));
+  const at=state.offset||0,order=new Set([...shelfItems.slice(at),...shelfItems.slice(0,at),...cat.items]);let fails=0;
+  for(const item of order){
+   if(item.type!=='video'||item.thumbFailed)continue;
+   const key=thumbKeyOf(item,item,cat);
+   if(!key||thumbKeysDone.has(key)&&lengthTable.has(key))continue;
+   if(!thumbKeysDone.has(key)&&thumbKeysDone.size>THUMB_LIMIT-1500)continue;
+   if(cat.token!==token||!fillMayRun(cat)||mediaQueue.length||mediaWorking){again=true;return}
+   if(findItemById(cat,item.id)!==item)continue;
+   try{await makeVideoThumb(item,'video');fails=0}
+   catch(error){if(error.name==='AbortError'){again=true;return}if(++fails>=3){fillStopped=token;return}}
+   await new Promise(resolve=>setTimeout(resolve,30));
+  }
+ }finally{fillBusy=false;if(again)armFill()}
+}
+function captureFrame(file,signal){return new Promise((resolve,reject)=>{let settled=false,element=document.createElement('video'),url=URL.createObjectURL(file),timer;const finish=(error,blob)=>{if(settled)return;settled=true;const seconds=element.duration;clearTimeout(timer);signal.removeEventListener('abort',abort);element.pause();element.removeAttribute('src');element.load();URL.revokeObjectURL(url);error?reject(error):resolve({blob,seconds})};const abort=()=>finish(new DOMException('已取消封面工作','AbortError'));signal.addEventListener('abort',abort,{once:true});element.preload='metadata';element.muted=true;element.playsInline=true;element.onloadedmetadata=()=>{element.currentTime=Math.min(5,Math.max(.05,(element.duration||1)*.05))};element.onseeked=()=>{try{let canvas=document.createElement('canvas');canvas.width=360;canvas.height=Math.min(720,Math.max(1,Math.round(360*element.videoHeight/element.videoWidth)));let ctx=canvas.getContext('2d');ctx.drawImage(element,0,0,canvas.width,canvas.height);canvas.toBlob(blob=>blob?finish(null,blob):finish(Error('無法擷取封面')),'image/jpeg',.72)}catch(error){finish(error)}};element.onerror=()=>finish(Error('此編碼無法擷取封面'));timer=setTimeout(()=>finish(Error('封面讀取逾時')),12000);element.src=url;});}
 function syncCatalogue(){const cat=activeCatalogue();state.items=cat.items;state.demo=cat.demo;state.loading=cat.loading;state.rootKey=cat.rootKey;$('rootName').textContent=cat.rootName;$('rootName').title=cat.rootPath||cat.rootName;$('stopScan').hidden=!cat.loading;if(cat.status){$('status').hidden=false;$('status').textContent=cat.status;$('status').classList.toggle('error',Boolean(cat.error))}else $('status').hidden=true;}
-function saveKindSettings(){const cat=activeCatalogue();cat.settings={cover:state.cover,hideControls:state.hideControls,drawerWidth:state.drawerWidth,drawerSide:state.drawerSide||'right',sortMode:state.sortMode||'name-asc',...(state.kind==='comic'?{single:state.single,width:state.width,singleZoom:state.singleZoom,readSpeed:state.readSpeed}:state.kind==='novel'?{novel:{...(state.novelPrefs||{})}}:{step:state.step,speed:state.speed,autoplay:state.autoplay,volume:state.volume??1})};}
+function saveKindSettings(){const cat=activeCatalogue();cat.settings={cover:state.cover,hideControls:state.hideControls,drawerWidth:state.drawerWidth,drawerSide:state.drawerSide||'right',sortMode:state.sortMode||'name-asc',...(state.kind==='comic'?{single:state.single,width:state.width,singleZoom:state.singleZoom,readSpeed:state.readSpeed,spread:state.spread||1,rtl:Boolean(state.rtl)}:state.kind==='novel'?{novel:{...(state.novelPrefs||{})}}:{step:state.step,speed:state.speed,autoplay:state.autoplay,volume:state.volume??1})};}
+function validVideoStep(n,fallback){
+ if(Number.isFinite(n)&&n>=.1&&n<=600)return n;
+ return Number.isFinite(fallback)&&fallback>=.1&&fallback<=600?fallback:5;
+}
 function settingsSnapshot(){saveKindSettings();return {comic:libraries.comic.settings,video:libraries.video.settings,novel:libraries.novel.settings}}
-function activateKind(kind){saveKindSettings();stopViewer();state.kind=kind;let cat=activeCatalogue(),p=cat.settings;state.sortMode=p.sortMode||'name-asc';state.cover=p.cover??210;state.hideControls=p.hideControls??true;state.drawerWidth=p.drawerWidth??440;state.drawerSide=p.drawerSide||'right';if(kind==='comic'){state.single=p.single??true;state.width=p.width??700;state.singleZoom=p.singleZoom??1;state.readSpeed=p.readSpeed??90}else if(kind==='novel'){state.novelPrefs={...NOVEL_DEFAULTS,...(p.novel||{})}}else{state.volume=p.volume??1;state.step=p.step??5;state.speed=p.speed??1;state.autoplay=p.autoplay??true}state.filter=cat.filter||'all';state.query=cat.query||'';state.limit=80;state.offset=cat.offset||0;$('search').value=state.query;syncCatalogue();cat.waiters.splice(0).forEach(resolve=>resolve());render();if(!cat.loaded&&window.chrome?.webview)chrome.webview.postMessage({action:'restore-library',kind});persist();}
+function activateKind(kind){saveKindSettings();stopViewer();switchCollectionLibrary(kind);state.kind=kind;let cat=activeCatalogue(),p=cat.settings;state.sortMode=p.sortMode||'name-asc';state.cover=p.cover??210;state.hideControls=p.hideControls??true;state.drawerWidth=p.drawerWidth??440;state.drawerSide=p.drawerSide||'right';if(kind==='comic'){state.single=p.single??true;state.width=p.width??700;state.singleZoom=p.singleZoom??1;state.readSpeed=p.readSpeed??90;state.spread=p.spread||1;state.rtl=Boolean(p.rtl)}else if(kind==='novel'){state.novelPrefs={...NOVEL_DEFAULTS,...(p.novel||{})}}else{state.volume=p.volume??1;state.step=validVideoStep(p.step,state.step);syncVideoStep();state.speed=p.speed??1;state.autoplay=p.autoplay??true}state.filter=cat.filter||'all';state.query=cat.query||'';state.limit=80;state.offset=cat.offset||0;$('search').value=state.query;syncCatalogue();cat.waiters.splice(0).forEach(resolve=>resolve());render();if(!cat.loaded&&window.chrome?.webview){window.restoreAsked=kind;chrome.webview.postMessage({action:'restore-library',kind})}persist();}
 function stopScan(kind=state.kind){window.stopNativeScan?.(kind);let cat=libraries[kind];cat.token++;cat.waiters.splice(0).forEach(resolve=>resolve());cat.loading=false;cat.status='已停止背景掃描；已找到的項目仍可使用。';if(state.kind===kind){syncCatalogue();if($('viewer').hidden)render();else shelfDirty=true}}
 async function activeScan(cat,token,descriptor){const folder=descriptor.directoryDone?.replace(/\/$/,'')||(descriptor.path||'').split('/').slice(0,-1).join('/');while(cat.token===token&&(cat.mutating||state.kind!==cat.kind||(state.current&&state.current.folder!==folder&&cat.freshFolders?.has(state.current.folder))))await new Promise(resolve=>cat.waiters.push(resolve));return cat.token===token}
 function refreshCurrentBook(item){const current=state.current;if(current?.type!=='comic'||current.id!==item.id||current===item)return;const path=current.pages[state.page]?.path;state.current=item;pageRange=null;pageRangeBook=null;const index=item.pages.findIndex(page=>page.path===path);state.page=index>=0?index:Math.min(state.page,item.pages.length-1);cancelReaderPreload();renderPages();}
@@ -273,9 +396,37 @@ function restoreItems(cached,rootHandle,kind){
   })
  }):prepareItem({...item,rootHandle,rootKey:cached.rootKey,mediaKind:kind})));
 }
-async function importCatalogue(iterable,root,options={}){let kind=options.kind||state.kind,cat=libraries[kind];cat.token++;cat.waiters.splice(0).forEach(resolve=>resolve());const token=cat.token;if(state.kind===kind){stopViewer();clearMedia()}cat.loading=true;cat.loaded=true;cat.demo=false;cat.rootName=root;cat.rootPath=options.rootPath||'';if(cat.rootPath)window.noteRootPath?.(kind,cat.rootPath,root);cat.rootKey=options.rootKey||'';cat.metrics=freshMetrics();cat.freshFolders=new Set();cat.error=false;cat.removedPaths=[];cat.excludedFolders=options.excludedFolders||[];cat.status='正在背景掃描檔名，找到的項目會先顯示。';cat.items=[];indexCatalogue(cat);cat.filter='all';cat.query='';cat.offset=0;if(state.kind===kind){state.filter='all';state.query='';state.offset=0;$('search').value='';syncCatalogue();render()}
- let display=new Map(),live=new Map(),count=0,rejected=0,skipped=0,last=0,lastCheckpoint=-Infinity;
- try{if(cat.rootKey&&options.rootHandle){let old=await cacheGet('indexes',kind);if(cat.token!==token)return;if(old?.rootKey===cat.rootKey){cat.items=restoreItems(old,options.rootHandle,kind).filter(i=>!excludedItem(cat,i));indexCatalogue(cat);display=new Map(cat.items.map(i=>[i.id,i]));cat.metrics.cacheUsed=true;cat.metrics.firstItemsMs=performance.now()-cat.metrics.started;if(state.kind===kind){cat.status='先顯示上次的清單，背景檢查更新。';syncCatalogue();render()}}}
+// A rescan must not throw away covers and pages that are already loaded and unchanged.
+function adoptPage(old,fresh){
+ if(!old)return fresh;
+ // Only covers carry a size and time in the saved list; other pages are checked against the file read.
+ const size=old.size??old.file?.size,mtime=old.mtime??old.file?.lastModified;
+ if(size==null&&mtime==null&&old.url||size!=null&&size!==fresh.size||mtime!=null&&fresh.mtime!=null&&Math.abs(mtime-fresh.mtime)>1)return fresh;
+ return Object.assign(old,fresh);
+}
+function carryThumb(old,item){
+ if(old&&old!==item&&old.thumbURL&&old.size===item.size&&old.mtime===item.mtime){
+  const url=old.thumbURL;thumbLRU.delete(old);old.thumbURL=null;keepThumb(item,url);
+ }
+ return item;
+}
+function sameIndex(before,after){
+ if(!before||before.length!==after.length)return false;
+ for(let i=0;i<after.length;i++){
+  const a=before[i],b=after[i],keys=Object.keys(b);
+  if(Object.keys(a).length!==keys.length)return false;
+  for(const key of keys){
+   if(key!=='pages'){if(a[key]!==b[key])return false;continue}
+   if(a.pages?.length!==b.pages.length)return false;
+   for(let p=0;p<b.pages.length;p++)if(a.pages[p]!==b.pages[p])return false;
+  }
+ }
+ return true;
+}
+async function importCatalogue(iterable,root,options={}){let kind=options.kind||state.kind,cat=libraries[kind];if(kind==='video')loadLengths();cat.token++;cat.waiters.splice(0).forEach(resolve=>resolve());const token=cat.token;if(state.kind===kind){stopViewer();clearMedia()}cat.loading=true;cat.loaded=true;cat.demo=false;cat.rootName=root;cat.rootPath=options.rootPath||'';if(cat.rootPath)window.noteRootPath?.(kind,cat.rootPath,root);cat.rootKey=options.rootKey||'';cat.rotational=options.rotational;cat.metrics=freshMetrics();cat.freshFolders=new Set();cat.error=false;cat.removedPaths=[];cat.excludedFolders=options.excludedFolders||[];cat.status='正在背景掃描檔名，找到的項目會先顯示。';cat.items=[];indexCatalogue(cat);cat.filter='all';cat.query='';cat.offset=0;if(state.kind===kind){state.filter='all';state.query='';state.offset=0;$('search').value='';syncCatalogue();render()}
+ let display=new Map(),live=new Map(),storedItems=null,checkpointGap=15000,count=0,rejected=0,skipped=0,last=0,lastCheckpoint=-Infinity;
+ const known=new Map();
+ try{if(cat.rootKey&&options.rootHandle){let old=await cacheGet('indexes',kind);if(cat.token!==token)return;if(old?.rootKey===cat.rootKey){cat.items=restoreItems(old,options.rootHandle,kind).filter(i=>!excludedItem(cat,i));indexCatalogue(cat);display=new Map(cat.items.map(i=>[i.id,i]));if(!old.partial)storedItems=old.items;cat.metrics.cacheUsed=true;cat.metrics.firstItemsMs=performance.now()-cat.metrics.started;if(state.kind===kind){cat.status='先顯示上次的清單，背景檢查更新。';syncCatalogue();render()}}}
  function flush(force=false){
   if(cat.token!==token)return;
   let now=performance.now();
@@ -286,7 +437,7 @@ async function importCatalogue(iterable,root,options={}){let kind=options.kind||
   cat.items=next;
   indexCatalogue(cat);
   cat.metrics.names=count;
-  if(cat.rootKey&&cat.items.length&&now-lastCheckpoint>15000){lastCheckpoint=now;cachePut('indexes',kind,{rootKey:cat.rootKey,rootName:root,time:Date.now(),partial:true,items:cat.items.map(cacheItem)})}
+  if(cat.rootKey&&!storedItems&&cat.items.length&&now-lastCheckpoint>checkpointGap){lastCheckpoint=now;checkpointGap*=2;cachePut('indexes',kind,{rootKey:cat.rootKey,rootName:root,time:Date.now(),partial:true,items:cat.items.map(cacheItem)})}
   if(cat.items.length&&cat.metrics.firstItemsMs===null)cat.metrics.firstItemsMs=now-cat.metrics.started;
   cat.status=`背景掃描檔名：已找到 ${cat.items.length.toLocaleString()} ${KIND_TEXT[kind].items}（${count.toLocaleString()} 個檔名）。可以先開啟觀看。`;
   if(state.kind===kind){
@@ -312,10 +463,10 @@ async function importCatalogue(iterable,root,options={}){let kind=options.kind||
   let lazy={...descriptor,name:leaf,path:name,rootKey:cat.rootKey,mediaKind:kind};
   if(kind==='comic'&&isImage(leaf)){
    const id='comic/'+folder;let item=live.get(id);
-   if(!item){item=prepareItem({id,title:folder.split('/').pop(),folder,type:'comic',pages:[]});live.set(id,item);display.set(id,item)}
-   item.pages.push(lazy);
+   if(!item){known.set(id,new Map(display.get(id)?.pages?.map(page=>[page.path,page])||[]));item=prepareItem({id,title:folder.split('/').pop(),folder,type:'comic',pages:[]});live.set(id,item);display.set(id,item)}
+   item.pages.push(adoptPage(known.get(id).get(name),lazy));
   }else if(kind==='video'&&isVideo(leaf)){
-   const id='video/'+name;let item=prepareItem({...lazy,id,title:leaf.replace(/\.[^.]+$/,''),folder,type:'video'});
+   const id='video/'+name;let item=carryThumb(display.get(id),prepareItem({...lazy,id,title:leaf.replace(/\.[^.]+$/,''),folder,type:'video'}));
    live.set(id,item);display.set(id,item);
   }else if(kind==='novel'&&isNovel(leaf)){
    const id='novel/'+name;let item=prepareItem({...lazy,id,title:leaf.replace(/\.[^.]+$/,''),folder,type:'novel'});
@@ -329,14 +480,21 @@ async function importCatalogue(iterable,root,options={}){let kind=options.kind||
  cat.status=`${cat.items.length.toLocaleString()} ${KIND_TEXT[kind].items}；清單已完成${skipped?'，有 '+skipped+' 個資料夾無法讀取':''}。`;
  if(!cat.items.length)cat.status=kind==='comic'?'這個資料夾沒有支援的圖片。':kind==='novel'?'這個資料夾沒有支援的小說（TXT、Word .docx、EPUB）。':'這個資料夾沒有支援的影片。';
  if(state.kind===kind){syncCatalogue();if($('viewer').hidden)render();else{shelfDirty=true;foldersDirty=true}}
- if(cat.rootKey)await cachePut('indexes',kind,{rootKey:cat.rootKey,rootName:root,time:Date.now(),items:cat.items.map(cacheItem)});
+ if(cat.rootKey){
+  // The full list can be many megabytes. Write it only when something in it changed.
+  const items=cat.items.map(cacheItem);
+  if(!sameIndex(storedItems,items))await cachePut('indexes',kind,{rootKey:cat.rootKey,rootName:root,time:Date.now(),items});
+ }
  cat.metrics.cacheSaved=true;
  }catch(error){if(cat.token!==token)return;window.stopNativeScan?.(kind);cat.loading=false;cat.error=true;cat.status='部分資料讀取失敗：'+error.message+'；已找到的項目仍可使用。';if(state.kind===kind){syncCatalogue();if($('viewer').hidden)render();else shelfDirty=true}}}
 async function* discoverHandle(handle,prefix='',excluded=[]){if(excluded.some(path=>relativeWithin(prefix.replace(/\/$/,''),path)))return;let children=[];try{for await(const [name,entry]of handle.entries()){if(entry.kind==='directory')children.push([name,entry]);else yield{name,path:prefix+name,parentHandle:handle,entryName:name}}yield{directoryDone:prefix};children.sort((a,b)=>nat.compare(a[0],b[0]));for(const [name,entry]of children)yield*discoverHandle(entry,prefix+name+'/',excluded)}catch(error){yield{scanError:prefix,scanErrorMessage:error.message}}}
 
+// The order the viewer steps through. The new layout keeps the order that was on the wall when the
+// work was opened, so a filter such as "not seen yet" does not change under the viewer.
+function viewingList(kind){return $('drawer').classList.contains('open')?drawerItems():window.flowQueue?.(kind)||filterCollections(getSortedCatalogueItems(libraries[kind],state.sortMode))}
 function drawerItems(){
  let kind=state.current?.type||state.kind,cat=libraries[kind],query=$('folderSearch').value.trim().toLocaleLowerCase(),scope=$('folderScope').value;
- const sorted=getSortedCatalogueItems(cat,state.sortMode);
+ const sorted=filterCollections(getSortedCatalogueItems(cat,state.sortMode));
  if(!scope&&!query)return sorted;
  return sorted.filter(i=>(!scope||i.folder===scope||i.folder.startsWith(scope+'/'))&&(!query||(i._search||(i.folder+'/'+i.title).toLocaleLowerCase()).includes(query)));
 }
@@ -359,10 +517,11 @@ function renderFolderNavigator(){
  applyDrawerPosition();pressables($('drawer'));
 }
 function applyDrawerPosition(){const drawer=$('drawer');drawer.classList.toggle('drawer-left',state.drawerSide==='left');$('drawerSide').value=state.drawerSide||'right';drawer.style.setProperty('--drawer-width',state.drawerWidth+'px')}
-function applySingleZoom(){if(!state.single||state.current?.type!=='comic')return;const stage=$('stage'),img=stage.querySelector('.page'),frame=stage.querySelector('.page-frame');if(!img||!frame||!img.naturalWidth)return;const styles=getComputedStyle(stage),width=stage.offsetWidth-parseFloat(styles.paddingLeft)-parseFloat(styles.paddingRight)-parseFloat(styles.borderLeftWidth)-parseFloat(styles.borderRightWidth),height=stage.offsetHeight-parseFloat(styles.paddingTop)-parseFloat(styles.paddingBottom)-parseFloat(styles.borderTopWidth)-parseFloat(styles.borderBottomWidth);let fit=Math.min(width/img.naturalWidth,height/img.naturalHeight),z=state.singleZoom||1,w=img.naturalWidth*fit*z,h=img.naturalHeight*fit*z;img.style.width=w+'px';img.style.height=h+'px';frame.style.width=Math.max(width,w)+'px';frame.style.height=Math.max(height,h)+'px';syncReaderSize();}
-function initLibraryFeatures(){let previous={};try{previous=JSON.parse(localStorage.getItem('player-settings-v2')||'{}')}catch{}libraries.comic.settings=previous.comic||{};libraries.video.settings=previous.video||{};libraries.novel.settings=previous.novel||{};const cat=activeCatalogue();cat.items=state.items;indexCatalogue(cat);cat.demo=state.demo;cat.loaded=state.demo;cat.rootName='示範書庫';state.drawerWidth=libraries.comic.settings.drawerWidth||440;state.singleZoom=libraries.comic.settings.singleZoom||1;Object.assign(state,libraries.comic.settings);render();
+function applySingleZoom(){if(!state.single||state.current?.type!=='comic')return;const stage=$('stage'),img=stage.querySelector('.page'),frame=stage.querySelector('.page-frame');if(!img||!frame||!img.naturalWidth)return;const styles=getComputedStyle(stage),width=stage.offsetWidth-parseFloat(styles.paddingLeft)-parseFloat(styles.paddingRight)-parseFloat(styles.borderLeftWidth)-parseFloat(styles.borderRightWidth),height=stage.offsetHeight-parseFloat(styles.paddingTop)-parseFloat(styles.paddingBottom)-parseFloat(styles.borderTopWidth)-parseFloat(styles.borderBottomWidth);const row=[...frame.querySelectorAll('.page')];if(row.length>1){const ratio=row.reduce((sum,el)=>sum+el.naturalWidth/el.naturalHeight,0),tall=Math.min(height,width/ratio)*(state.singleZoom||1);for(const el of row){el.style.height=tall+'px';el.style.width=tall*el.naturalWidth/el.naturalHeight+'px'}frame.style.width=Math.max(width,tall*ratio)+'px';frame.style.height=Math.max(height,tall)+'px';syncReaderSize();return}let fit=Math.min(width/img.naturalWidth,height/img.naturalHeight),z=state.singleZoom||1,w=img.naturalWidth*fit*z,h=img.naturalHeight*fit*z;img.style.width=w+'px';img.style.height=h+'px';frame.style.width=Math.max(width,w)+'px';frame.style.height=Math.max(height,h)+'px';syncReaderSize();}
+function initLibraryFeatures(){let previous={};try{previous=JSON.parse(localStorage.getItem('player-settings-v2')||'{}')}catch{}libraries.comic.settings=previous.comic||{};libraries.video.settings=previous.video||{};libraries.novel.settings=previous.novel||{};const cat=activeCatalogue();cat.items=state.items;indexCatalogue(cat);cat.demo=state.demo;cat.loaded=state.demo;cat.rootName='示範書庫';state.drawerWidth=libraries.comic.settings.drawerWidth||440;state.singleZoom=libraries.comic.settings.singleZoom||1;Object.assign(state,libraries.comic.settings);state.step=validVideoStep(libraries.video.settings.step,saved.step);syncVideoStep();render();
  $('drawerSide').onchange=e=>{state.drawerSide=e.target.value;applyDrawerPosition();persist()};applyDrawerPosition();
  let folderSearchTimer=0;
+ $('stage').addEventListener('scroll',()=>{if(state.single||state.current?.type!=='comic')return;noteStripScroll();scheduleStrip()},{passive:true});
  $('stopScan').onclick=()=>stopScan();
  $('folderSearch').oninput=()=>{clearTimeout(folderSearchTimer);folderSearchTimer=setTimeout(()=>{folderLimit=80;renderFolderNavigator()},120)};
  $('folderScope').onchange=()=>{folderLimit=80;renderFolderNavigator()};
@@ -381,9 +540,16 @@ function initLibraryFeatures(){let previous={};try{previous=JSON.parse(localStor
 let pageRange=null,pageWindowBusy=false,pageRangeBook=null;
 function makePageNode(item,index){
  const page=item.pages[index];page.ownerId=item.id;
- const tpl=document.createElement('template');
- tpl.innerHTML=picture(page,'第 '+(index+1)+' 頁','page').replace('data-media=',`data-page="${index}" data-media=`);
- return tpl.content.firstElementChild;
+ const ready=readerPool.get(page);
+ let img;
+ if(ready?.ready&&!ready.img.isConnected){img=ready.img;readerPool.delete(page);img.removeAttribute('style')}
+ else{
+  img=new Image();img.decoding='async';img.className='page';
+  if(page.url)img.src=page.url;
+  else{img.src=placeholder;img.dataset.wait='1';if(item._pageRatio)img.style.aspectRatio=item._pageRatio}
+ }
+ img.dataset.page=index;img.alt='第 '+(index+1)+' 頁';
+ return img;
 }
 function makeEdgeNode(action,label){
  const div=document.createElement('div');div.className='page-block-edge';div.dataset.edgeBlock=action;
@@ -415,19 +581,21 @@ function renderContinuousBlock(start,end,anchor=null){
   if(start>0)stage.insertBefore(makeEdgeNode('previous-block','載入前段頁面'),stage.firstElementChild);
   if(end<item.pages.length)stage.append(makeEdgeNode('next-block','載入後段頁面'));
   pageRange={start,end};pageRangeBook=item;
-  hydrateMedia(stage);pressables(stage);
+  pressables(stage);
   if(anchorEl&&beforeTop!==null&&anchorEl.isConnected){
    const delta=anchorEl.getBoundingClientRect().top-beforeTop;
    if(Math.abs(delta)>.5)stage.scrollTop+=delta;
   }
   requestAnimationFrame(()=>{pageWindowBusy=false});
+  scheduleStrip();
   return;
  }
  pageRange={start,end};pageRangeBook=item;
- let html=start>0?'<div class="page-block-edge" data-edge-block="previous-block"><button data-action="previous-block">載入前段頁面</button></div>':'';
- for(let index=start;index<end;index++){const page=item.pages[index];page.ownerId=item.id;html+=picture(page,'第 '+(index+1)+' 頁','page').replace('data-media=',`data-page="${index}" data-media=`)}
- if(end<item.pages.length)html+='<div class="page-block-edge" data-edge-block="next-block"><button data-action="next-block">載入後段頁面</button></div>';
- stage.innerHTML=html;hydrateMedia(stage);pressables(stage);
+ const strip=document.createDocumentFragment();
+ if(start>0)strip.append(makeEdgeNode('previous-block','載入前段頁面'));
+ for(let index=start;index<end;index++)strip.append(makePageNode(item,index));
+ if(end<item.pages.length)strip.append(makeEdgeNode('next-block','載入後段頁面'));
+ stage.replaceChildren(strip);pressables(stage);scheduleStrip();
  if(anchor){const target=stage.querySelector(`[data-page="${anchor.index}"]`);if(target)stage.scrollTop=target.offsetTop-stage.offsetTop-anchor.top}
  requestAnimationFrame(()=>{pageWindowBusy=false});
 }
@@ -435,14 +603,15 @@ function shiftPageBlock(direction){
  if(!pageRange||state.current?.type!=='comic')return;
  const stage=$('stage'),stageTop=stage.getBoundingClientRect().top;
  let visible=null;
- for(const el of stage.children){if(el.dataset.page!==undefined&&el.getBoundingClientRect().bottom>stageTop+80){visible=el;break}}
+ for(const el of stage.children){if(el.dataset.page!==undefined&&el.getBoundingClientRect().bottom>stageTop){visible=el;break}}
  const anchor=visible?{index:Number(visible.dataset.page),top:visible.getBoundingClientRect().top-stageTop}:null;
  let {start,end}=pageRange;
- if(direction>0){end=Math.min(state.current.pages.length,end+24);if(end-start>80)start=end-80}
- else{start=Math.max(0,start-24);if(end-start>80)end=start+80}
+ const at=anchor?.index??state.page; // never drop the page being read, however short the pages are
+ if(direction>0){end=Math.min(state.current.pages.length,end+24);if(end-start>80)start=Math.max(start,Math.min(end-80,at-10))}
+ else{start=Math.max(0,start-24);if(end-start>80)end=Math.min(end,Math.max(start+80,at+20))}
  renderContinuousBlock(start,end,anchor);
 }
-function managePageWindow(){if(pageWindowBusy)return true;if(!pageRange||state.single)return false;const stage=$('stage');if(stage.scrollTop+stage.clientHeight>stage.scrollHeight-320&&pageRange.end<state.current.pages.length){shiftPageBlock(1);return true}if(stage.scrollTop<100&&pageRange.start>0){shiftPageBlock(-1);return true}return false}
+function managePageWindow(){if(pageWindowBusy)return true;if(!pageRange||state.single)return false;const stage=$('stage'),{ahead}=stripReach();if(stage.scrollTop+stage.clientHeight>stage.scrollHeight-ahead&&pageRange.end<state.current.pages.length){shiftPageBlock(1);return true}if(stage.scrollTop<stage.clientHeight&&stripSpeed<=0&&pageRange.start>0){shiftPageBlock(-1);return true}return false}
 
 // Preserve live cover buttons and decoded images across background catalogue updates.
 let shelfPointerHeld=false,shelfRenderDeferred=false;
@@ -468,7 +637,11 @@ function syncShelfCards(container,markup,items=null){
      if(freshArt)art.replaceChildren(...freshArt.childNodes);
     }
     const meta=node.querySelector('.book-meta');
-    if(meta){
+    if(meta&&item.type==='video'){
+     const place=meta.querySelector('.book-place'),length=meta.querySelector('.video-length'),text=videoLengthText(item),where=videoPlace(item);
+     if(place.textContent!==where)place.textContent=place.title=where;
+     if(length.textContent!==text)length.textContent=text;
+    }else if(meta){
      const disp=folderDisplay(item);
      const expected=item.type==='novel'?novelCardMeta(item):(item.type==='comic'?(disp.title!==item.title?disp.title+' · ':'')+item.pages.length+' 頁':item.folder)+(state.progress[item.id]?' · 已有進度':'');
      if(meta.textContent!==expected)meta.textContent=expected;
@@ -501,33 +674,254 @@ function folderDisplay(item){
  item._display=disp;item._displayTitle=item.title;item._displayFolder=item.folder;
  return disp;
 }
-let readerPreloadTimer=null,readerPreloadToken=0,readerPreloadImage=null;
-function cancelReaderPreload(){clearTimeout(readerPreloadTimer);readerPreloadToken++;if(readerPreloadImage){readerPreloadImage.removeAttribute('src');readerPreloadImage=null}}
-async function preloadSinglePage(item,targetIndex,token){
- const page=item.pages[targetIndex];
- if(!page||page.url)return;
- page.ownerId=item.id;
- const file=await resolveFile(page);
- if(token!==readerPreloadToken||state.current!==item)return;
- const image=new Image();image.decoding='async';image.fetchPriority='low';readerPreloadImage=image;
- image.src=rememberBlob(page,file);
- await image.decode();
- if(token===readerPreloadToken){const metrics=activeCatalogue().metrics;metrics.preloadedPages=(metrics.preloadedPages||0)+1}
+// Pages are decoded into detached images before they are needed; a page is only put on
+// screen once it can be painted, so the previous picture stays until then.
+const readerPool=new Map();
+let readerView=null,readerBusy=0,readerSettle=0,readerSettled=false,readerIdle=0,bookDirection=1;
+const READER_BYTES=(navigator.deviceMemory||8)<8?80e6:160e6;
+function startPageIndex(item){return Math.max(0,Math.min(state.progress[item.id]?.page||0,(item.pages?.length||1)-1))}
+function cancelReaderPreload(){readerView=null;clearTimeout(readerSettle);readerSettled=false}
+function emptyReaderPool(){clearTimeout(readerIdle);cancelReaderPreload();readerPool.clear()}
+function restReader(){cancelReaderPreload();clearTimeout(readerIdle);readerIdle=setTimeout(()=>{if(!readerView)readerPool.clear()},20000)}
+function noteReaderPosition(item,index){
+ clearTimeout(readerIdle);
+ if(readerView?.item!==item)readerView={item,index,direction:1,shown:null};
+ readerView.direction=Math.sign(index-readerView.index)||readerView.direction;
+ readerView.index=index;
+ // Neighbouring books are only prepared once the reader has paused on a page.
+ clearTimeout(readerSettle);readerSettled=false;
+ readerSettle=setTimeout(()=>{readerSettled=true;pumpReader()},300);
 }
-function scheduleReaderPreload(){
- clearTimeout(readerPreloadTimer);
- const item=state.current,index=state.page;
- if(!state.single||item?.type!=='comic')return;
- const hasNext=Boolean(item.pages[index+1]),hasPrev=index>0&&!item.pages[index-1]?.url;
- if(!hasNext&&!hasPrev)return;
- const token=++readerPreloadToken;
- readerPreloadTimer=setTimeout(async()=>{
-  try{
-   if(state.current!==item||state.page!==index)return;
-   if(hasNext)await preloadSinglePage(item,index+1,token);
-   if(token===readerPreloadToken&&state.current===item&&state.page===index&&hasPrev)await preloadSinglePage(item,index-1,token);
-  }catch{}
- },30);
+function neighbourItem(offset){
+ const item=state.current;if(!item)return null;
+ const list=viewingList(item.type);
+ const index=list.findIndex(i=>i.id===item.id);
+ return index<0?null:list[index+offset]||null;
+}
+// Two or three pages side by side (new layout). A landscape scan is already a spread and stands alone.
+function spreadSize(){return window.flowOn?.()&&state.single&&state.current?.type==='comic'?state.spread||1:1}
+function spreadPages(item,index,size=spreadSize()){
+ const shown=[index];
+ if(item.pages[index]?._wide)return shown;
+ for(let n=1;n<size&&index+n<item.pages.length&&!item.pages[index+n]._wide;n++)shown.push(index+n);
+ return shown;
+}
+function spreadStep(direction){
+ const size=spreadSize(),item=state.current,page=state.page;
+ if(size===1)return direction;
+ if(direction>0){const n=spreadPages(item,page).length;return page+n>=item.pages.length?0:n}
+ for(let n=Math.min(size,page);n>1;n--)if(spreadPages(item,page-n).length===n)return -n;
+ return page?-1:0;
+}
+// How far a turn goes depends on which neighbours are landscape. Until their sizes are known the turn waits.
+let heldTurns=null;
+function holdTurn(direction){
+ const size=spreadSize(),item=state.current,page=state.page;
+ if(heldTurns?.item===item&&heldTurns.page===page){heldTurns.list.push(direction);if(heldTurns.list.length>12)heldTurns.list.length=12;return true}
+ const from=direction>0?page:Math.max(0,page-size),to=direction>0?Math.min(item.pages.length,page+size):page;
+ if(!item.pages.slice(from,to).some(p=>p._wide===undefined))return false;
+ const held=heldTurns={item,page,list:[direction],needs:()=>item.pages.slice(from,to)};
+ if(readerView)readerView.direction=direction;
+ pumpReader();
+ // A disk that does not answer must not lock the book.
+ setTimeout(()=>{if(heldTurns!==held)return;for(const p of item.pages.slice(from,to))p._wide??=false;releaseTurns()},2500);
+ return true;
+}
+function releaseTurns(){
+ const held=heldTurns;if(!held)return;
+ heldTurns=null;if(held.item!==state.current||held.page!==state.page||spreadSize()===1)return;
+ const list=held.list;
+ while(list.length){
+  changePage(list.shift(),undefined,false);
+  if(heldTurns){heldTurns.list.push(...list.slice(0,12-heldTurns.list.length));return}
+ }
+}
+function showSpread(view){
+ const item=view.item,indexes=spreadPages(item,state.page),entries=indexes.map(i=>readerPool.get(item.pages[i]));
+ if(entries.some(e=>!e?.ready&&!e?.failed))return;
+ const stage=$('stage'),nodes=entries.map((entry,n)=>{
+  if(entry.ready){entry.img.style.aspectRatio='';entry.img.alt='第 '+(indexes[n]+1)+' 頁';return entry.img}
+  const note=document.createElement('p');note.textContent='第 '+(indexes[n]+1)+' 頁讀取失敗';return note;
+ });
+ if(state.rtl)nodes.reverse();
+ let frame=stage.querySelector('.page-frame');
+ if(!frame||stage.children.length!==1){frame=document.createElement('div');frame.className='page-frame';stage.replaceChildren(frame)}
+ if(nodes.length!==frame.childNodes.length||nodes.some((node,n)=>node!==frame.childNodes[n]))frame.replaceChildren(...nodes);
+ if(!view.shown)stage.scrollTop=stage.scrollLeft=0;
+ view.shown=item.pages[state.page];view.shownPages=new Set(indexes.map(i=>item.pages[i]));
+ applySingleZoom();updatePageLabel();
+}
+function renderSinglePage(item){
+ const changed=readerView?.item!==item,index=state.page,page=item.pages[index];
+ noteReaderPosition(item,index);
+ if(!page)return;
+ const entry=readerPool.get(page);
+ if(entry?.failed)readerPool.delete(page);
+ if(entry?.ready)showSinglePage(readerView,page,entry.img);
+ else if(changed&&$('stage').querySelector('.page-frame')){
+  // A sleeping disk can take seconds: do not keep the old book under the new title that long.
+  const view=readerView;
+  setTimeout(()=>{if(readerView===view&&!view.shown&&state.single&&state.current===item)$('stage').querySelector('.page-frame')?.replaceChildren()},350);
+ }
+ pumpReader();
+}
+function showSinglePage(view,page,img){
+ if(!view||view!==readerView||!state.single||state.current!==view.item)return;
+ if(spreadSize()>1){showSpread(view);return}
+ if(view.item.pages[state.page]!==page)return;
+ const stage=$('stage');
+ let frame=stage.querySelector('.page-frame');
+ if(!frame||stage.children.length!==1){
+  frame=document.createElement('div');frame.className='page-frame';
+  stage.replaceChildren(frame);
+ }
+ img.removeAttribute('data-page');img.removeAttribute('data-media');img.style.aspectRatio='';
+ if(frame.firstChild!==img||frame.childNodes.length>1)frame.replaceChildren(img);
+ if(!view.shown)stage.scrollTop=stage.scrollLeft=0;
+ view.shown=page;view.shownPages=null;
+ img.alt='第 '+(state.page+1)+' 頁';
+ applySingleZoom();
+}
+function wantedPages(){
+ const view=readerView,wanted=[];
+ if(!view||state.current!==view.item)return wanted;
+ const {item,index,direction}=view,add=(book,i)=>{const page=book?.pages?.[i];if(page&&!wanted.some(w=>w.page===page))wanted.push({page,item:book,index:i})};
+ let nearReady=true;
+ if(state.single){
+  const size=spreadSize(),shown=spreadPages(item,index);
+  for(const i of shown)add(item,i);
+  if(size>1){
+   const entries=shown.map(i=>readerPool.get(item.pages[i]));
+   if(entries.some(e=>!e?.ready&&!e?.failed))return wanted;
+   const bytes=entries.reduce((sum,e)=>sum+(e.ready?e.img.naturalWidth*e.img.naturalHeight*4:0),0)/shown.length||1,room=Math.floor(READER_BYTES/bytes)-shown.length,ahead=Math.max(size,Math.min(size*2,room)),edge=direction>0?shown[shown.length-1]:index;
+   for(let n=1;n<=ahead;n++)add(item,edge+n*direction);
+   if(bytes*size<48e6)for(let n=1;n<=size;n++)add(item,(direction>0?index:shown[shown.length-1])-n*direction);
+   nearReady=wanted.every(w=>{const e=readerPool.get(w.page);return e?.ready||e?.failed});
+  }else{
+  const current=readerPool.get(item.pages[index]);
+  // The page being waited for has the disk to itself.
+  if(!current?.ready)return wanted;
+  const bytes=current.img.naturalWidth*current.img.naturalHeight*4,ahead=Math.max(1,Math.min(4,Math.floor(READER_BYTES/Math.max(1,bytes))));
+  for(let n=1;n<=ahead;n++)add(item,index+n*direction);
+  if(bytes<48e6)add(item,index-direction);
+  nearReady=wanted.every(w=>{const e=readerPool.get(w.page);return e?.ready||e?.failed});
+  }
+ }else nearReady=!continuousBusy();
+ if(readerSettled)for(const offset of [bookDirection,-bookDirection]){
+  const next=neighbourItem(offset);
+  if(next?.type==='comic'&&!next.demo){
+   const page=next.pages[startPageIndex(next)];
+   if(nearReady||readerPool.has(page))add(next,startPageIndex(next));
+  }
+ }
+ return wanted;
+}
+function pumpReader(){
+ if(!readerView)return;
+ const wanted=wantedPages(),pages=new Set(wanted.map(w=>w.page)),view=readerView;
+ const size=spreadSize(),visible=state.single?spreadPages(view.item,view.index):[];
+ const waiting=state.single&&visible.some(i=>{const e=readerPool.get(view.item.pages[i]);return !e?.ready&&!(size>1&&e?.failed)});
+ let spare=4,spareBytes=READER_BYTES;
+ for(const [page,entry] of [...readerPool].reverse()){
+  if(pages.has(page)||page===view.shown||view.shownPages?.has(page)||entry.loading)continue;
+  // While moving fast keep a few recent pages: the reader may turn straight back.
+  const same=entry.item.id===view.item.id,near=same?waiting&&Math.abs(entry.index-view.index)<=2+size:waiting||!readerSettled;
+  if(entry.ready&&near&&spare>0&&spareBytes>0){spare--;spareBytes-=entry.img.naturalWidth*entry.img.naturalHeight*4;continue}
+  readerPool.delete(page);
+ }
+ // A background rescan can replace the book while its page was being decoded.
+ if(state.single&&state.current===view.item){
+  const page=view.item.pages[state.page],entry=readerPool.get(page);
+  if(size>1){if(view.shown!==page||visible.some(i=>!view.shownPages?.has(view.item.pages[i])))showSpread(view)}
+  else if(entry?.ready&&view.shown!==page)showSinglePage(view,page,entry.img);
+ }
+ wanted.forEach((want,order)=>{
+  if(readerPool.has(want.page))return;
+  // One extra slot for the requested page, so stale preloads never delay it.
+  if(readerBusy>=(order<visible.length&&waiting?3:2))return;
+  loadReaderImage(want);
+ });
+}
+async function loadReaderImage({page,item,index}){
+ const img=new Image(),entry={item,index,img,loading:true,ready:false,failed:false};
+ readerPool.set(page,entry);readerBusy++;
+ const requested=()=>state.single&&readerView&&readerView.item===state.current&&(state.current.pages[state.page]===page||spreadSize()>1&&spreadPages(state.current,state.page).some(i=>state.current.pages[i]===page));
+ try{
+  page.ownerId=item.id;
+  const file=page.url?null:await resolveFile(page);
+  if(readerPool.get(page)!==entry)return;
+  // Paged past while the disk was busy: do not read it for nothing.
+  if(!requested()&&readerView?.item===item&&state.single&&Math.abs(readerView.index-index)>2+spreadSize()*3){readerPool.delete(page);return}
+  img.decoding='async';img.className='page';img.fetchPriority=requested()?'high':'low';
+  img.src=page.url||rememberBlob(page,file);
+  await img.decode();
+  entry.ready=true;page._wide=img.naturalWidth>img.naturalHeight*1.15;
+  if(requested())showSinglePage(readerView,page,img);
+  else{const metrics=activeCatalogue().metrics;metrics.preloadedPages=(metrics.preloadedPages||0)+1}
+ }catch(error){
+  entry.failed=true;page._wide=false;
+  if(requested()&&spreadSize()>1){announce('圖片讀取失敗：'+page.name);showSpread(readerView)}
+  else if(requested()){
+   const message='圖片讀取失敗：'+page.name+'（'+error.message+'）';
+   $('stage').textContent=message;readerView.shown=null;announce(message);
+  }
+ }finally{
+  entry.loading=false;readerBusy--;
+  if(heldTurns?.item===item&&heldTurns.needs().every(p=>p._wide!==undefined))releaseTurns();
+  pumpReader();
+ }
+}
+
+// Continuous reading: load by distance from the viewport and scroll speed. The stage is its
+// own scroller, so an IntersectionObserver margin would not reach beyond its edges.
+let stripLoading=0,stripFrame=0,stripSpeed=0,stripTop=0,stripTime=0;
+function noteStripScroll(){
+ const now=performance.now(),top=$('stage').scrollTop,elapsed=now-stripTime;
+ if(elapsed>0&&elapsed<200)stripSpeed=stripSpeed*.7+(top-stripTop)/elapsed*1000*.3;else stripSpeed=0;
+ stripTop=top;stripTime=now;
+}
+function stripReach(){
+ const speed=performance.now()-stripTime<250?stripSpeed:0;
+ return {speed,ahead:Math.min(14000,Math.max($('stage').clientHeight*2.5,Math.abs(speed)*2.5))};
+}
+function continuousBusy(){return stripLoading>0||Boolean($('stage').querySelector('img.page[data-wait]'))&&stripCandidates().length>0}
+function stripCandidates(){
+ const stage=$('stage'),view=stage.clientHeight,box=stage.getBoundingClientRect(),{speed,ahead}=stripReach(),down=speed>=0,found=[];
+ for(const img of stage.querySelectorAll('img.page[data-wait="1"]')){
+  const rect=img.getBoundingClientRect(),top=rect.top-box.top,below=top-view,above=-(top+rect.height);
+  const distance=below>0?below:above>0?above:0,forward=below>0?down:!down;
+  if(distance>(forward||!distance?ahead:view))continue;
+  found.push({img,score:distance?distance*(forward?1:2)+1:0});
+ }
+ return found.sort((a,b)=>a.score-b.score);
+}
+function pumpStrip(){
+ if(state.single||state.current?.type!=='comic'||!pageRange)return;
+ const slots=ioSlots(2,4),visible=slots+1;
+ if(stripLoading>=visible)return;
+ for(const {img,score} of stripCandidates()){
+  if(stripLoading>=(score?slots:visible))break;
+  loadStripPage(img);
+ }
+}
+function scheduleStrip(){if(!stripFrame)stripFrame=requestAnimationFrame(()=>{stripFrame=0;pumpStrip()})}
+async function loadStripPage(img){
+ const item=state.current,page=item?.pages[Number(img.dataset.page)];
+ if(!page)return;
+ img.dataset.wait='2';stripLoading++;
+ try{
+  const file=page.url?null:await resolveFile(page);
+  if(!img.isConnected||state.current!==item){img.dataset.wait='1';return}
+  img.src=page.url||rememberBlob(page,file);
+  await img.decode();
+  img.removeAttribute('data-wait');img.style.aspectRatio='';
+  item._pageRatio=img.naturalWidth/img.naturalHeight;
+ }catch(error){
+  if(img.isConnected&&state.current===item){img.dataset.wait='failed';announce('圖片讀取失敗：'+page.name+'（'+error.message+'）')}
+ }finally{
+  stripLoading--;
+  if(state.current&&!state.single){scheduleStrip();if(!stripLoading)pumpReader()}
+ }
 }
 
 function relativeWithin(path,parent){path=(path||'').replace(/\/$/,'').toLocaleLowerCase();parent=(parent||'').replace(/\/$/,'').toLocaleLowerCase();return path===parent||path.startsWith(parent+'/')}
@@ -538,11 +932,15 @@ function compareLibraryItems(a,b,mode=state.sortMode||'name-asc'){
  if(mode==='name-desc')return-byName();
  if(mode==='favorites-first'){const difference=Number(isFavorite(b))-Number(isFavorite(a));if(difference)return difference}
  if(mode==='pages-desc'||mode==='pages-asc'){const difference=(a.pages?.length||0)-(b.pages?.length||0);if(difference)return mode==='pages-desc'?-difference:difference}
+ if(mode==='newest'){const difference=itemTime(b)-itemTime(a);if(difference)return difference}
+ if(mode==='recent'){const difference=(window.recentRank?.(b)||0)-(window.recentRank?.(a)||0);if(difference)return difference}
  return byName();
 }
+// Listed with the file names already; nothing is read for it. For a comic it is the first page's time.
+function itemTime(item){return item.mtime??item.pages?.[0]?.mtime??0}
 function getSortedCatalogueItems(cat,mode=state.sortMode||'name-asc'){
  const favVer=mode==='favorites-first'?favoriteVersion:0;
- const key=cat.version+':'+mode+':'+favVer;
+ const key=cat.version+':'+mode+':'+favVer+':'+(mode==='recent'?window.recentVersion||0:0);
  if(cat._sortCache&&cat._sortCache.key===key)return cat._sortCache.list;
  const list=[...cat.items].sort((a,b)=>compareLibraryItems(a,b,mode));
  cat._sortCache={key,list};
@@ -552,4 +950,4 @@ function orderedLibraryItems(items,mode=state.sortMode||'name-asc'){
  for(const cat of Object.values(libraries))if(cat.items===items)return getSortedCatalogueItems(cat,mode);
  return [...items].sort((a,b)=>compareLibraryItems(a,b,mode));
 }
-function syncShelfSort(){const allowed=['name-asc','name-desc','favorites-first',...(state.kind==='comic'?['pages-desc','pages-asc']:[])];if(!allowed.includes(state.sortMode))state.sortMode='name-asc';$('shelfSort').querySelectorAll('[data-comic-sort]').forEach(option=>{option.hidden=state.kind!=='comic';option.disabled=state.kind!=='comic'});$('shelfSort').value=state.sortMode}
+function syncShelfSort(){const allowed=['name-asc','name-desc','newest','recent','favorites-first',...(state.kind==='comic'?['pages-desc','pages-asc']:[])];if(!allowed.includes(state.sortMode))state.sortMode='name-asc';$('shelfSort').querySelectorAll('[data-comic-sort]').forEach(option=>{option.hidden=state.kind!=='comic';option.disabled=state.kind!=='comic'});$('shelfSort').value=state.sortMode}

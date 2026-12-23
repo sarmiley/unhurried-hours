@@ -24,8 +24,22 @@ internal sealed class CompatibleVideo : IDisposable {
     internal double Position,Duration,Volume;
     internal bool Loaded,HasAudio,HasVideo,Paused=true;
     internal string Failure;
+    // FirstFrame: the picture for the starting position is on the panel, so it can be uncovered.
+    // Hold: prepared behind the current video, paused until the user switches to it.
+    internal bool FirstFrame,Hold,ResumeFailed;
+    // The privacy curtain is down: nothing may start or resume playing.
+    internal static volatile bool Curtain;
+    internal double StartedAt;
+    internal bool Smooth;
+    internal string Source;
+    internal static string ShaderCache;
+    internal System.Windows.Forms.Panel Surface;
+    bool settled,endReported;
     internal int ProcessId;
     internal Task Stopped;
+    // Ready: the decoder is connected. Exited: it went away by itself.
+    internal Task Ready;
+    internal bool Exited;
     internal Action<string> Notify;
     internal Action<string,string> Input;
     internal static bool IsTransportStream(string file){string e=Path.GetExtension(file).ToLowerInvariant();return e==".ts"||e==".mts"||e==".m2ts";}
@@ -36,16 +50,18 @@ internal sealed class CompatibleVideo : IDisposable {
     }
     static string Number(double value){return value.ToString(CultureInfo.InvariantCulture);}
     // wid: native window that receives the picture. testing without embedTest decodes without any output.
-    internal async Task Start(string engine,string file,string input,double start,double volume,double speed,bool testing,long wid,bool embedTest,bool smooth=false) {
+    internal async Task Start(string engine,string file,string input,double start,double volume,double speed,bool testing,long wid,bool embedTest,bool smooth=false,bool hold=false) {
         if(!File.Exists(engine))throw new FileNotFoundException("缺少相容播放核心，請保留應用旁的 engine 資料夾。",engine);
         if(!File.Exists(file))throw new FileNotFoundException("影片已不存在。",file);
         string name="slowread-"+Guid.NewGuid().ToString("N");
-        Volume=volume;Position=start;startPaused=testing;
-        var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--idle=no","--keep-open=no","--save-position-on-quit=no","--drag-and-drop=no",
+        Volume=volume;Position=start;startPaused=testing;Hold=hold;StartedAt=start;Smooth=smooth;Source=file;
+        var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--idle=no","--keep-open=yes","--save-position-on-quit=no","--drag-and-drop=no",
             "--osc=no","--input-default-bindings=no","--input-builtin-bindings=no","--window-dragging=no",
             "--input-ipc-server=\\\\.\\pipe\\"+name,"--input-conf="+input,
-            "--hwdec=auto-safe","--cache=yes","--demuxer-max-bytes=128MiB","--demuxer-max-back-bytes=32MiB","--demuxer-readahead-secs=10",
+            "--hwdec=auto-safe","--cache=yes","--demuxer-max-bytes="+(hold?"24MiB":"128MiB"),"--demuxer-max-back-bytes=96MiB","--demuxer-readahead-secs="+(hold?"2":"20"),
             "--sub-auto=exact","--osd-level=0","--volume="+Number(volume),"--speed="+Number(speed),"--pause=yes"};
+        // Compiled picture shaders are kept beside the other program data: written once, then reused.
+        if(ShaderCache!=null){args.Add("--gpu-shader-cache=yes");args.Add("--gpu-shader-cache-dir="+ShaderCache);}
         if(IsTransportStream(file)){
             // Joined recordings restart their timestamps; without these the length is
             // reported as ~92000s and playback jumps to the end at the join.
@@ -72,19 +88,91 @@ internal sealed class CompatibleVideo : IDisposable {
         if(disposed)return;
         writer=new StreamWriter(pipe,new UTF8Encoding(false),4096,true){AutoFlush=true};
         RunReader();
-        int index=1;foreach(string property in new[]{"time-pos","duration","volume","aid","vid","pause"})Send("observe_property",index++,property);
+        int index=1;foreach(string property in new[]{"time-pos","duration","volume","aid","vid","pause","seeking","eof-reached"})Send("observe_property",index++,property);
         // Query too: file-loaded can precede the IPC connection for small local files.
         Send("get_property","duration");
-        if(resumePending)unpauseAfterResume=!testing;else Send("set_property","pause",testing);
+        if(resumePending)unpauseAfterResume=!testing;else Send("set_property","pause",testing||Hold||Curtain);
+    }
+    // A prepared video becomes the current one: normal buffering, current volume and speed, play.
+    internal void Release(double start,double volume,double speed){
+        Hold=false;Volume=volume;
+        Send("set_property","demuxer-max-bytes",128*1024*1024);Send("set_property","demuxer-readahead-secs",20);
+        Send("set_property","volume",volume);Send("set_property","speed",speed);
+        if(Math.Abs(start-StartedAt)>1.5)Send("seek",start,"absolute+exact");
+        Send("set_property","pause",startPaused||Curtain);
+    }
+    void CheckFirstFrame(){
+        if(FirstFrame||!settled||resumePending||resumeTarget>0)return;
+        FirstFrame=true;if(Notify!=null)Notify("shown");
+    }
+    // One key frame scaled down and returned through a pipe; nothing is written to disk.
+    internal static byte[] Thumbnail(string engine,string file,System.Threading.CancellationToken cancel,double at){double seconds;return Thumbnail(engine,file,cancel,at,false,out seconds);}
+    internal static byte[] Cover(string engine,string file,System.Threading.CancellationToken cancel,out double seconds){
+        byte[] image=Thumbnail(engine,file,cancel,-1,false,out seconds);
+        // Joined recordings only report a sane length when their timestamps are linearized, and then
+        // they cannot start part way in.
+        if(IsTransportStream(file)){
+            double plain=seconds;byte[] opening=Thumbnail(engine,file,cancel,-1,true,out seconds);image=image??opening;
+            if(seconds<=0&&plain<43200)seconds=plain;
+        }
+        return image;
+    }
+    // Some MP4 files are cut into hundreds of parts, and the decoder visits every one of them while
+    // opening: seconds on a spinning disk. That is only needed for fragmented recordings ("mvex"),
+    // whose index continues in the parts. Anything unclear is opened the thorough way.
+    static bool IndexIsComplete(string file){
+        string e=Path.GetExtension(file).ToLowerInvariant();if(e!=".mp4"&&e!=".m4v"&&e!=".mov")return false;
+        try{using(var s=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,4096)){
+            long at=0,end=s.Length;bool inside=false;byte[] head=new byte[16];
+            for(int i=0;i<64&&at+8<=end;i++){
+                s.Position=at;int got=0,n;while(got<16&&(n=s.Read(head,got,16-got))>0)got+=n;if(got<8)return false;
+                long size=((long)head[0]<<24)|((long)head[1]<<16)|((long)head[2]<<8)|head[3];int header=8;
+                string type=Encoding.ASCII.GetString(head,4,4);
+                if(size==1){if(got<16)return false;size=0;for(int k=8;k<16;k++)size=(size<<8)|head[k];header=16;}else if(size==0)size=end-at;
+                if(size<header||size>end-at)return false;
+                if(!inside&&type=="moov"){inside=true;end=at+size;at+=header;continue;}
+                if(inside&&type=="mvex")return false;
+                at+=size;
+            }
+            return inside&&at==end;
+        }}catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
+    }
+    static byte[] Thumbnail(string engine,string file,System.Threading.CancellationToken cancel,double at,bool linear,out double seconds){
+        seconds=0;
+        var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--msg-level=all=no,term-msg=info","--term-playing-msg=length=${=duration}","--no-audio","--sid=no","--hwdec=no","--vd-lavc-threads=2","--cache=no",linear?"--start=0":at<0?"--start=5%":"--start="+Number(at),"--hr-seek=no","--frames=1",
+            at<0?"--vf=scale=480:-2":"--vf=scale=360:-2","--of=image2pipe","--ovc=mjpeg","--ovcopts=strict=unofficial","--o=-"};
+        if(linear){args.Add("--demuxer-lavf-o=correct_ts_overflow=0");args.Add("--demuxer-lavf-linearize-timestamps=yes");}
+        // A sleeping or failing disk must not hold this slot: look briefly, then open the thorough way.
+        cancel.ThrowIfCancellationRequested();
+        var index=Task.Run(()=>IndexIsComplete(file));
+        if(index.Wait(3000,cancel)&&index.Result)args.Add("--demuxer-lavf-o=fflags=+ignidx");
+        args.Add("--");args.Add(file);
+        cancel.ThrowIfCancellationRequested();
+        using(var job=Process.Start(new ProcessStartInfo(engine,String.Join(" ",args.ConvertAll(Quote))){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Path.GetDirectoryName(engine)}))
+        using(var limit=System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancel)){
+            try{job.PriorityClass=ProcessPriorityClass.BelowNormal;}catch{}
+            limit.CancelAfter(12000);
+            using(limit.Token.Register(()=>{try{job.Kill();}catch{}}))
+            using(var buffer=new MemoryStream()){
+                job.StandardOutput.BaseStream.CopyTo(buffer);
+                // Everything but this one line is silenced, so it always fits in the pipe.
+                var length=System.Text.RegularExpressions.Regex.Match(job.StandardError.ReadToEnd(),@"length=([0-9.]+)");job.WaitForExit(2000);
+                if(length.Success)Double.TryParse(length.Groups[1].Value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out seconds);
+                cancel.ThrowIfCancellationRequested();
+                byte[] image=buffer.ToArray();
+                return image.Length>500&&image[0]==0xFF&&image[1]==0xD8?image:null;
+            }
+        }
     }
     internal void Send(params object[] command){lock(gate){if(disposed||writer==null)return;try{writer.WriteLine(json.Serialize(new{command=command}));}catch(IOException){}}}
     void Resume(){
         resumePending=false;
         // A joined recording only reveals its full length as it is read. A position
         // beyond the known length would clamp to the end and count as finished.
-        if(resumeAt>Duration-1){Position=0;if(Notify!=null)Notify("resume-unreachable");}
+        if(resumeAt>Duration-1){Position=0;ResumeFailed=true;if(Notify!=null)Notify("resume-unreachable");}
         else{resumeTarget=resumeAt;resumeSentAt=DateTime.UtcNow;Send("seek",resumeAt,"absolute+exact");}
-        if(unpauseAfterResume)Send("set_property","pause",false);
+        if(unpauseAfterResume)Send("set_property","pause",Hold||Curtain);
+        CheckFirstFrame();
     }
     static bool Selected(object value){string text=Convert.ToString(value);return text!="no"&&text!="False";}
     async void RunReader(){
@@ -100,11 +188,15 @@ internal sealed class CompatibleVideo : IDisposable {
                     if(prop=="aid")HasAudio=Selected(value);
                     else if(prop=="vid")HasVideo=Selected(value);
                     else if(prop=="pause"){Paused=Convert.ToBoolean(value);urgent=true;}
+                    // Unavailable until playback starts, then false once the frame is on screen.
+                    else if(prop=="seeking"){settled=!Convert.ToBoolean(value);CheckFirstFrame();continue;}
+                    // The last picture stays up (keep-open) while the next video takes over.
+                    else if(prop=="eof-reached"){if(Convert.ToBoolean(value)&&!endReported&&!resumePending){endReported=ended=true;if(Notify!=null)Notify("ended");}continue;}
                     else if(Double.TryParse(Convert.ToString(value,CultureInfo.InvariantCulture),NumberStyles.Float,CultureInfo.InvariantCulture,out n)){
                         if(prop=="time-pos"){
                             // Keep reporting the saved position until the resume seek lands.
                             if(resumePending)continue;
-                            if(resumeTarget>0){if(Math.Abs(n-resumeTarget)>5&&(DateTime.UtcNow-resumeSentAt).TotalSeconds<3)continue;resumeTarget=0;}
+                            if(resumeTarget>0){if(Math.Abs(n-resumeTarget)>5&&(DateTime.UtcNow-resumeSentAt).TotalSeconds<3)continue;resumeTarget=0;CheckFirstFrame();}
                             Position=n;
                             if(Math.Abs(n-lastNotifiedPos)>1.5)urgent=true;
                         }else if(prop=="duration"){Duration=n;Loaded=n>0;urgent=true;if(resumePending&&n>0)Resume();}
@@ -130,7 +222,7 @@ internal sealed class CompatibleVideo : IDisposable {
                 }
             }
         }}catch(Exception error){if(!disposed)Failure=error.Message;}
-        finally{if(!disposed&&Notify!=null)Notify(ended?"ended":"closed");}
+        finally{Exited=true;if(!disposed&&!endReported&&Notify!=null)Notify(ended?"ended":"closed");}
     }
     // Ends the session and returns a task that completes once mpv has released the file.
     internal Task DisposeAsync(){

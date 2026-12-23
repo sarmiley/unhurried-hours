@@ -29,6 +29,7 @@ function syncFavoriteButtons(){
  });
  for(const key of favoriteButtonRefs.keys())if(!live.has(key))favoriteButtonRefs.delete(key);
 }
-function toggleFavorite(item){const key=favoriteKey(item),yes=!isFavorite(item);if(yes)favoriteState[item.type][key]=true;else delete favoriteState[item.type][key];favoriteVersion++;saveFavorites();if(state.filter==='favorites')state.offset=0;render();syncFavoriteButtons();announce(yes?'已加入我的最愛':'已取消收藏')}
-function relocateFavorites(kind,source,destination){if(!source||!destination)return;const from=normalizeFavoritePath(source),to=normalizeFavoritePath(destination);let changed=false;for(const [key,value]of Object.entries(favoriteState[kind]))if(value&&(key===from||key.startsWith(from+'\\'))){favoriteState[kind][to+key.slice(from.length)]=true;changed=true}if(changed){favoriteVersion++;saveFavorites()}}
+function toggleFavorite(item){setFavorite(item.type,favoriteKey(item),!isFavorite(item))}
+function setFavorite(kind,key,yes){if(yes)favoriteState[kind][key]=true;else delete favoriteState[kind][key];favoriteVersion++;saveFavorites();if(state.filter==='favorites')state.offset=0;render();syncFavoriteButtons();announce(yes?'已加入我的最愛':'已取消收藏')}
+function relocateFavorites(kind,source,destination){relocateCollections(kind,source,destination);if(!source||!destination)return;const from=normalizeFavoritePath(source),to=normalizeFavoritePath(destination);let changed=false;for(const [key,value]of Object.entries(favoriteState[kind]))if(value&&(key===from||key.startsWith(from+'\\'))){favoriteState[kind][to+key.slice(from.length)]=true;changed=true}if(changed){favoriteVersion++;saveFavorites()}}
 document.addEventListener('click',event=>{const button=event.target.closest('[data-favorite-id]');if(!button)return;event.preventDefault();event.stopImmediatePropagation();const item=favoriteButtonRefs.get(button.dataset.favoriteKind+'|'+button.dataset.favoriteId);if(item)toggleFavorite(item)},{capture:true});

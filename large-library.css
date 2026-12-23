@@ -31,3 +31,21 @@
 .shelf-sort{display:flex;align-items:center;gap:8px;color:var(--secondary);font-size:12px}.shelf-sort select{min-height:36px;max-width:160px}.shelf-tools{row-gap:8px}
 .book-entry,.drawer .folder-item{contain:layout style}
 @media(hover:hover) and (pointer:fine){.book.ui-press--surface:hover:not(:disabled){filter:none}}
+
+.tabs {flex-wrap:wrap}
+.book-entry>.group-edit {position:absolute;top:8px;left:8px;width:34px;height:34px;padding:0;border-radius:50%;background:#18181bd9;color:#fff;font-size:21px}
+.book-entry>.group-edit:hover {background:#c73b33}
+#collectionDialog {width:min(660px,94vw);max-height:85vh;overflow:auto}
+.collection-head,#collectionCreate,.collection-row,#collectionConfirm:not([hidden]) {display:flex;align-items:center;gap:8px}
+.collection-head {justify-content:space-between}
+.collection-head h2 {margin:0}
+#collectionHint,#collectionMsg {color:var(--secondary);overflow-wrap:anywhere;line-height:1.55}
+#collectionDialog input,#collectionKind {background:var(--canvas);color:var(--text);border-radius:8px;border:1px solid var(--line);padding:9px}
+#collectionName,.collection-row>input,.collection-row>button:first-child {flex:1;min-width:0}
+#collectionList {margin-top:16px;max-height:41vh;overflow:auto}
+.collection-row {border-top:1px solid var(--line);padding:8px 0}
+.collection-row button {font-size:14px;padding:6px 10px;white-space:nowrap}
+.collection-row>button:first-child {text-align:left;overflow:hidden;text-overflow:ellipsis}
+.collection-row button[aria-pressed=true],#collectionDone {background:#bc3933;color:white}
+#collectionConfirm span {flex:1;overflow-wrap:anywhere}
+#collectionDialog button:disabled {opacity:.5}

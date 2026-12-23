@@ -1,12 +1,26 @@
 (function(){
   if(!window.chrome||!window.chrome.webview)return;
   const scans=new Map();
+  // A message carrying a folder handle can arrive after the plain messages posted behind it.
+  // Batches that get here first wait for their folder instead of being lost.
+  const earlyScans=new Map();
+  const finishedScans=new Set();
   const fileRequests=new Map();
   window.nativeReadFile=function(page){return new Promise((resolve,reject)=>{const kind=page.mediaKind||state.kind,requestId='file-'+Date.now()+'-'+Math.random().toString(36).slice(2),timer=setTimeout(()=>{fileRequests.delete(requestId);reject(Error('本機檔案讀取逾時'));},15000);fileRequests.set(requestId,{resolve,reject,timer});chrome.webview.postMessage({action:'read-media',kind,path:page.path,rootKey:page.rootKey||libraries[kind].rootKey,requestId});});};
-  window.stopNativeScan=function(kind){for(const [id,stream]of scans){if(stream.kind!==kind)continue;stream.done=true;stream.queue.length=0;stream.wake?.();scans.delete(id);chrome.webview.postMessage({action:'stop-native-scan',kind,scanId:id});}};
+  // One key frame and the length, from the bundled decoder.
+  const thumbRequests=new Map();
+  window.nativeVideoThumb=function(item,signal){return new Promise((resolve,reject)=>{
+    const requestId='thumb-'+Date.now()+'-'+Math.random().toString(36).slice(2),stop=()=>{thumbRequests.delete(requestId);reject(new DOMException('已取消封面工作','AbortError'));};
+    if(signal.aborted){stop();return;}
+    signal.addEventListener('abort',stop,{once:true});thumbRequests.set(requestId,{resolve,reject,stop});
+    chrome.webview.postMessage({action:'video-thumb',kind:'video',path:item.path||item.name,rootKey:item.rootKey||libraries.video.rootKey||'',requestId});
+  });};
+  window.cancelNativeThumbs=function(){if(!thumbRequests.size)return;chrome.webview.postMessage({action:'cancel-video-thumbs'});for(const request of [...thumbRequests.values()])request.stop();};
+  window.stopNativeScan=function(kind){for(const [id,stream]of scans){if(stream.kind!==kind)continue;stream.done=true;stream.queue.length=0;stream.wake?.();scans.delete(id);finishedScans.add(id);chrome.webview.postMessage({action:'stop-native-scan',kind,scanId:id});}};
   function scanFiles(data,handle){
     stopNativeScan(data.kind);const stream={kind:data.kind,queue:[],done:false,wake:null};scans.set(data.scanId,stream);
-    return(async function*(){try{while(true){if(!stream.queue.length){if(stream.done)break;await new Promise(resolve=>stream.wake=resolve);stream.wake=null;continue;}const batch=stream.queue.shift();for(const record of batch)yield{...record,rootHandle:handle};chrome.webview.postMessage({action:'scan-ack',kind:data.kind,scanId:data.scanId});}}finally{if(scans.get(data.scanId)===stream){scans.delete(data.scanId);chrome.webview.postMessage({action:'stop-native-scan',kind:data.kind,scanId:data.scanId});}}})();
+    const early=earlyScans.get(data.scanId);earlyScans.delete(data.scanId);if(early){stream.queue.push(...early.batches);stream.done=early.done;}
+    return(async function*(){try{while(true){if(!stream.queue.length){if(stream.done)break;await new Promise(resolve=>stream.wake=resolve);stream.wake=null;continue;}const batch=stream.queue.shift();for(const record of batch)yield{...record,rootHandle:handle};chrome.webview.postMessage({action:'scan-ack',kind:data.kind,scanId:data.scanId});}}finally{if(scans.get(data.scanId)===stream){scans.delete(data.scanId);finishedScans.add(data.scanId);chrome.webview.postMessage({action:'stop-native-scan',kind:data.kind,scanId:data.scanId});}}})();
   }
   document.addEventListener('click',function(event){
     const button=event.target.closest('button[data-action]');
@@ -18,12 +32,15 @@
   },true);
   chrome.webview.addEventListener('message',async function(event){
     try{
+      if(event.data.action==='video-thumb-result'){const pending=thumbRequests.get(event.data.requestId);if(!pending)return;thumbRequests.delete(event.data.requestId);if(event.data.cancelled)pending.stop();else if(event.data.data)pending.resolve({blob:new Blob([Uint8Array.from(atob(event.data.data),c=>c.charCodeAt(0))],{type:'image/jpeg'}),seconds:event.data.seconds});else pending.reject(Object.assign(Error(event.data.missing?'找不到影片檔':'此編碼無法擷取封面'),{missing:Boolean(event.data.missing)}));return}
+      if(event.data.action==='video-peek-result'||event.data.action==='backup-result'){window.flowReply?.(event.data);return}
+      if(event.data.action==='host-back'){returnToLibrary();return}
       const objects=Array.from(event.additionalObjects||[]);
       if(event.data.action==='native-file-result'){const pending=fileRequests.get(event.data.requestId);if(pending){clearTimeout(pending.timer);fileRequests.delete(event.data.requestId);if(event.data.success&&objects[0])pending.resolve(objects[0]);else pending.reject(Error(event.data.message||'無法取得本機檔案'));}return;}else if(event.data.action==='native-scan'){
-        const stream=scans.get(event.data.scanId);if(stream){stream.queue.push(event.data.records||[]);stream.done=Boolean(event.data.done);stream.wake?.();}return;
+        const stream=scans.get(event.data.scanId);if(stream){stream.queue.push(event.data.records||[]);stream.done=Boolean(event.data.done);stream.wake?.();}else if(!finishedScans.has(event.data.scanId)){const early=earlyScans.get(event.data.scanId)||{batches:[],done:false};early.batches.push(event.data.records||[]);early.done=Boolean(event.data.done);earlyScans.set(event.data.scanId,early);}return;
       }else if(event.data.action==='native-folder'&&objects[0]){
         const handle=objects[0],source=event.data.scanId?scanFiles(event.data,handle):fromHandle(handle,handle.name+'/',event.data.excludedFolder?[event.data.excludedFolder]:[]);
-        await importFiles(source,handle.name,{kind:event.data.kind||state.kind,rootHandle:handle,rootKey:event.data.rootKey,rootPath:event.data.rootPath,excludedFolders:event.data.excludedFolder?[event.data.excludedFolder]:[]});
+        await importFiles(source,handle.name,{kind:event.data.kind||state.kind,rootHandle:handle,rootKey:event.data.rootKey,rootPath:event.data.rootPath,rotational:event.data.rotational,excludedFolders:event.data.excludedFolder?[event.data.excludedFolder]:[]});
       }else if(event.data.action==='native-files'){
         stopNativeScan(event.data.kind||state.kind);
         async function* files(){for(let index=0;index<objects.length;index++){const handle=objects[index];yield{fileHandle:handle,name:handle.name,path:handle.name,sourcePath:event.data.sourcePaths?.[index]};}}
@@ -31,7 +48,7 @@
       }else if(event.data.action==='native-path-missing')window.handlePathMissing?.(event.data.kind,event.data.path);else if(event.data.action==='native-error')announce('無法開啟：'+event.data.message);
     }catch(error){announce('讀取本機檔案失敗：'+error.message);}
   });
-  chrome.webview.postMessage({action:'restore-library',kind:state.kind});
+  if(window.restoreAsked!==state.kind)chrome.webview.postMessage({action:'restore-library',kind:state.kind});
   const help=document.querySelector('#help p');
   if(help)help.textContent='慢讀隨映支援本機漫畫、小說（TXT／Word／EPUB）閱讀與影片播放。可直接選取資料夾或貼上路徑；影片以 WebView2 播放，AVI／MKV／TS 等格式在主視窗內以相容核心播放。';
   document.querySelectorAll('#help p').forEach(p=>{

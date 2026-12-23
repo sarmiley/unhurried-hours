@@ -33,7 +33,10 @@ internal static class Program {
     internal static bool ArchiveCopyTest; internal static bool ArchiveFailTest;
     internal static string ArchiveRootOverride;
     internal static bool DataRootGiven;
-    internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    // Performance checks run beside the user: off-screen, muted and never taking focus.
+    internal static bool QuietWindow;
+    internal static bool Recovered; // restarted by itself after the browser process went away
+    internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer{MaxJsonLength=64*1024*1024};
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SetCurrentProcessExplicitAppUserModelID(string value);
     [STAThread] static int Main(string[] args) {
         try {
@@ -43,7 +46,8 @@ internal static class Program {
                 else if(args[i]=="--self-test-actions")OperationsTest=true;
                 else if (args[i]=="--self-test" && i+1<args.Length) TestRoot=Path.GetFullPath(args[++i]);
                 else if(args[i]=="--benchmark-library" && i+1<args.Length) BenchmarkRoot=Path.GetFullPath(args[++i]);
-                else if(args[i]=="--benchmark-video") BenchmarkVideo=true; else if(args[i]=="--self-test-jpeg") JpegTest=true; else if(args[i]=="--self-test-novel") NovelTest=true;
+                else if(args[i]=="--recovered") Recovered=true;
+                else if(args[i]=="--quiet-window") QuietWindow=true; else if(args[i]=="--benchmark-video") BenchmarkVideo=true; else if(args[i]=="--self-test-jpeg") JpegTest=true; else if(args[i]=="--self-test-novel") NovelTest=true;
                 else if(args[i]=="--self-test-archive-copy")ArchiveCopyTest=true;
                 else if(args[i]=="--self-test-archive-fail")ArchiveFailTest=true;
                 else if(args[i]=="--archive-root" && i+1<args.Length) ArchiveRootOverride=Path.GetFullPath(args[++i]);
@@ -114,10 +118,45 @@ internal sealed class PlayerWindow : Form {
     readonly Dictionary<string,string> rootKeys=new Dictionary<string,string>();
     readonly Dictionary<string,System.Collections.Concurrent.ConcurrentDictionary<string,bool>> verifiedDirs=new Dictionary<string,System.Collections.Concurrent.ConcurrentDictionary<string,bool>>();
     // The mpv picture lives in this panel, above the web view and sized to its stage.
-    readonly Panel videoSurface=new Panel();
-    string surfaceSession;Rectangle surfaceBounds;bool surfaceVisible,embedTest,inputWritten;
+    // mpv embeds a disabled child HWND. Windows sends picture clicks to
+    // its parent, not to mpv's input.conf or the WebView underneath it.
+    sealed class PicturePanel : Panel {
+        public Action<string> Input;
+        public PicturePanel(){SetStyle(ControlStyles.StandardDoubleClick,true);}
+        protected override void WndProc(ref Message m){
+            const int LeftDown=0x201,LeftUp=0x202,LeftDouble=0x203;
+            if(m.Msg==LeftDown||m.Msg==LeftDouble||m.Msg==LeftUp){
+                if(m.Msg!=LeftUp&&Input!=null)Input(m.Msg==LeftDouble?"dblclick":"click");
+                return;
+            }
+            base.WndProc(ref m);
+        }
+    }
+    // Two decks: the picture on screen, and the next video paused underneath. A switch
+    // uncovers a panel that already shows its first frame, so no black gap is visible.
+    readonly PicturePanel idleSurface=new PicturePanel{Visible=false,TabStop=false,BackColor=Color.Black};
+    PicturePanel videoSurface;
+    CompatibleVideo standbyVideo,outgoingVideo;
+    bool pictureReady,flushing,flushed;
+    const int ThumbSlots=4;
+    readonly System.Threading.SemaphoreSlim thumbSlots=new System.Threading.SemaphoreSlim(ThumbSlots,ThumbSlots);
+    string mutatingSource;
+    System.Threading.CancellationTokenSource thumbCancel=new System.Threading.CancellationTokenSource();
+    string surfaceSession;Rectangle surfaceBounds,surfaceBar,surfaceDock,surfacePeek;bool surfaceVisible,surfaceOverlay,embedTest,inputWritten;
     Task videoStopping=Task.FromResult(0);
-    DateTime lastMouseMove=DateTime.MinValue;
+    DateTime lastPictureMove=DateTime.MinValue;
+    Point lastPicturePoint=Cursor.Position;
+    void PictureInput(string value){
+        if(closing||compatibleVideo==null||surfaceSession!=compatibleSession||!surfaceVisible)return;
+        if(value=="move"){
+            Point point=Cursor.Position;
+            // Resizing or uncovering a child window also sends WM_MOUSEMOVE.
+            if(Math.Abs(point.X-lastPicturePoint.X)<3&&Math.Abs(point.Y-lastPicturePoint.Y)<3)return;
+            if((DateTime.UtcNow-lastPictureMove).TotalMilliseconds<80)return;
+            lastPictureMove=DateTime.UtcNow;lastPicturePoint=point;
+        }else web.Focus();
+        Post(new{action="compatible-video-input",session=compatibleSession,type="mouse",value=value,doubleClickTime=SystemInformation.DoubleClickTime});
+    }
     string archiveRoot;
     readonly System.Threading.CancellationTokenSource closingCopy=new System.Threading.CancellationTokenSource();
     Task copying=Task.FromResult(0);
@@ -164,27 +203,57 @@ internal sealed class PlayerWindow : Form {
             foreach(var pair in new List<KeyValuePair<string,string>>(roots))
                 if(Directory.Exists(pair.Value)&&MediaFileActions.Within(folder,pair.Value))SendDirectory(pair.Value,pair.Key,false);
     }
-    void Post(object message){if(!closing&&web.CoreWebView2!=null)web.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(message));}
+    void Post(object message){if(!closing&&!browserGone&&web.CoreWebView2!=null)web.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(message));}
+    protected override bool ShowWithoutActivation {get{return Program.QuietWindow;}}
     static string ComputeRootKey(string path){using(var sha=SHA256.Create())return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));}
     string RootKey(string kind,string path){string cached;if(rootKeys.TryGetValue(kind,out cached))return cached;cached=ComputeRootKey(path);rootKeys[kind]=cached;return cached;}
     System.Collections.Concurrent.ConcurrentDictionary<string,bool> VerifiedDirCache(string kind){System.Collections.Concurrent.ConcurrentDictionary<string,bool> map;if(!verifiedDirs.TryGetValue(kind,out map)){map=new System.Collections.Concurrent.ConcurrentDictionary<string,bool>(StringComparer.OrdinalIgnoreCase);verifiedDirs[kind]=map;}return map;}
+    // Some mouse drivers send a Windows navigation command instead of DOM events.
+    protected override void WndProc(ref Message m) {
+        bool appBack=m.Msg==0x319 && ((m.LParam.ToInt64() >> 16) & 0xfff)==1;
+        bool mouseBack=(m.Msg==0x20b || m.Msg==0x20c) && ((m.WParam.ToInt64() >> 16) & 0xffff)==1;
+        if((appBack||mouseBack)&&!closing&&web!=null&&Trusted){
+            if(m.Msg!=0x20c)Post(new{action="host-back"});
+            m.Result=new IntPtr(1);
+            return;
+        }
+        base.WndProc(ref m);
+    }
     public PlayerWindow() {
         testing=Program.TestRoot!=null;
         try {string file=Path.Combine(Program.DataRoot,"library-roots.json");if(File.Exists(file))roots=Program.Json.Deserialize<Dictionary<string,string>>(File.ReadAllText(file,Encoding.UTF8));}catch{}
         Text="慢讀隨映"; BackColor=Color.FromArgb(17,17,19);
         ClientSize=new Size(1500,920);MinimumSize=new Size(760,560);StartPosition=FormStartPosition.CenterScreen;
         try {Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);} catch {}
-        if(testing) {StartPosition=FormStartPosition.Manual;Location=new Point(30000,30000);ShowInTaskbar=false;}
+        if(testing||Program.QuietWindow) {StartPosition=FormStartPosition.Manual;Location=new Point(30000,30000);ShowInTaskbar=false;}
         status.Text="正在開啟慢讀隨映…";status.ForeColor=Color.Gainsboro;status.Dock=DockStyle.Fill;status.TextAlign=ContentAlignment.MiddleCenter;status.Font=new Font("Microsoft JhengHei UI",12);
         Controls.Add(status);web.Dock=DockStyle.Fill;web.DefaultBackgroundColor=BackColor;Controls.Add(web);web.Visible=false;
-        videoSurface.BackColor=Color.Black;videoSurface.Visible=false;videoSurface.TabStop=false;Controls.Add(videoSurface);videoSurface.BringToFront();
+        videoSurface=idleSurface;Controls.Add(idleSurface);
+        // mpv and WebView2 own child windows. Only check the focused viewer.
+        var backCheck=new System.Windows.Forms.Timer{Interval=32};
+        bool backHeld=false;
+        backCheck.Tick+=delegate{
+            if(closing||!Trusted||!ClientRectangle.Contains(PointToClient(Cursor.Position)))return;
+            bool down=(Control.MouseButtons & MouseButtons.XButton1)!=0;
+            if(down&&!backHeld)Post(new{action="host-back"});
+            backHeld=down;
+        };
+        Activated+=delegate{backHeld=(Control.MouseButtons & MouseButtons.XButton1)!=0;backCheck.Start();};
+        Deactivate+=delegate{backCheck.Stop();};
+        FormClosed+=delegate{backCheck.Dispose();};
         LoadArchiveSettings();
         Shown+=async delegate { await Initialize(); };
         bool closeReady=false;
         FormClosing+=async delegate(object sender,FormClosingEventArgs e) {
             if(closing){if(!closeReady)e.Cancel=true;return;}
+            // The page batches progress writes; collect the last few seconds before it goes away.
+            if(!flushed&&!testing&&Trusted&&e.CloseReason!=CloseReason.WindowsShutDown){
+                e.Cancel=true;if(flushing)return;flushing=true;Hide();
+                try{await Task.WhenAny(FlushPage(),Task.Delay(800));}catch{}
+                flushed=true;Close();return;
+            }
             closing=true;closingCopy.Cancel();
-            if(compatibleVideo!=null)compatibleVideo.Dispose();videoSurface.Visible=false;
+            thumbCancel.Cancel();peekCancel.Cancel();foreach(var deck in new[]{compatibleVideo,standbyVideo,outgoingVideo})if(deck!=null)deck.Dispose();videoSurface.Visible=false;
             foreach(var scan in directoryScans.Values)scan.Dispose();
             // Let a cancelled cross-volume copy remove its staging folder. Never block this
             // thread for it: the copy may be waiting here for its Recycle Bin step.
@@ -199,6 +268,7 @@ internal sealed class PlayerWindow : Form {
         try {
             string runtime=Path.Combine(Program.DataRoot,"runtime-1.0.4370.26");
             uiFolder=Path.Combine(Program.DataRoot,"ui");
+            CompatibleVideo.ShaderCache=Path.Combine(Program.DataRoot,"shader-cache");
             await Task.Run(()=>{
                 Program.Materialize("WebView2Loader.dll",Path.Combine(runtime,"WebView2Loader.dll"));
                 Program.Materialize("index.html",Path.Combine(uiFolder,"index.html"));
@@ -208,7 +278,7 @@ internal sealed class PlayerWindow : Form {
             if(closing)return;
             CoreWebView2Environment.SetLoaderDllFolderPath(runtime);
             var options=new CoreWebView2EnvironmentOptions();
-            options.AdditionalBrowserArguments="--disk-cache-size=16777216 --media-cache-size=16777216"+(testing?" --mute-audio":"");
+            options.AdditionalBrowserArguments="--disk-cache-size=16777216 --media-cache-size=16777216"+(testing||Program.QuietWindow?" --mute-audio":"");
             environment=await CoreWebView2Environment.CreateAsync(null,Path.Combine(Program.DataRoot,"profile"),options);
             if(closing)return;
             await web.EnsureCoreWebView2Async(environment);
@@ -217,7 +287,10 @@ internal sealed class PlayerWindow : Form {
             core.Settings.IsStatusBarEnabled=false;core.Settings.IsPasswordAutosaveEnabled=false;core.Settings.IsGeneralAutofillEnabled=false;
             core.SetVirtualHostNameToFolderMapping("player.localhost",uiFolder,CoreWebView2HostResourceAccessKind.Deny);
             core.NavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
-                if(!e.Uri.StartsWith(Origin,StringComparison.OrdinalIgnoreCase)) e.Cancel=true;
+                if(!e.Uri.StartsWith(Origin,StringComparison.OrdinalIgnoreCase)){e.Cancel=true;return;}
+                // A page that loads again knows nothing about the old player or window state.
+                if(compatibleVideo!=null||standbyVideo!=null||outgoingVideo!=null)StopCompatibleVideo();
+                SetFullscreen(false);
             };
             core.NewWindowRequested+=delegate(object sender,CoreWebView2NewWindowRequestedEventArgs e) {
                 e.Handled=true;Uri uri;
@@ -228,21 +301,96 @@ internal sealed class PlayerWindow : Form {
             if(Program.BenchmarkRoot!=null)await core.AddScriptToExecuteOnDocumentCreatedAsync("window.__libraryMetadataTest=true;");
             core.ProcessFailed+=delegate(object sender,CoreWebView2ProcessFailedEventArgs e) {
                 if(closing)return;
-                status.Text="播放視窗已中斷，請關閉後重新開啟。\n"+e.ProcessFailedKind;status.Visible=true;status.BringToFront();
+                RecoverPage(e.ProcessFailedKind);
             };
             core.NavigationCompleted+=async delegate(object sender,CoreWebView2NavigationCompletedEventArgs e) {
                 if(!e.IsSuccess) {Fail(new Exception("畫面載入失敗："+e.WebErrorStatus));return;}
                 web.Visible=true;status.Visible=false;
-                if(testing && !testStarted) {testStarted=true;if(Program.JpegTest)await JpegSelfTest();else if(Program.NovelTest)await NovelSelfTest();else if(Program.BenchmarkRoot!=null)await Benchmark();else if(Program.ArchiveCopyTest||Program.ArchiveFailTest)await ArchiveCopySelfTest();else if(Program.OperationsTest)await FileActionSelfTest();else await SelfTest();}
+                if(testing && !testStarted) {testStarted=true;if(File.Exists(Path.Combine(Program.TestRoot,"controls.test")))await ControlSelfTest();else if(Program.JpegTest)await JpegSelfTest();else if(Program.NovelTest)await NovelSelfTest();else if(Program.BenchmarkRoot!=null)await Benchmark();else if(Program.ArchiveCopyTest||Program.ArchiveFailTest)await ArchiveCopySelfTest();else if(Program.OperationsTest)await FileActionSelfTest();else await SelfTest();}
             };
             core.Navigate(Origin+"index.html");
         } catch(Exception error) {Fail(error);}
+    }
+    readonly List<DateTime> pageFailures=new List<DateTime>();
+    int unresponsive;DateTime lastUnresponsive;bool browserGone;
+    // The library, reading positions and settings live on disk, so a crashed page can simply be loaded
+    // again. WebView2 restarts its graphics and helper processes by itself: those need nothing from us.
+    void RecoverPage(CoreWebView2ProcessFailedKind kind){
+        if(kind==CoreWebView2ProcessFailedKind.RenderProcessUnresponsive){
+            unresponsive=(DateTime.UtcNow-lastUnresponsive).TotalSeconds<30?unresponsive+1:1;lastUnresponsive=DateTime.UtcNow;
+            if(unresponsive<4)return;
+            unresponsive=0;
+        }
+        else if(kind!=CoreWebView2ProcessFailedKind.RenderProcessExited&&kind!=CoreWebView2ProcessFailedKind.BrowserProcessExited)return;
+        browserGone=kind==CoreWebView2ProcessFailedKind.BrowserProcessExited;
+        var now=DateTime.UtcNow;pageFailures.RemoveAll(t=>(now-t).TotalSeconds>60);pageFailures.Add(now);
+        bool again=pageFailures.Count<=3&&!testing&&!(browserGone&&Program.Recovered);
+        status.Text=again?"畫面中斷了，正在自動恢復…":"畫面一再中斷，已停止自動恢復。請關閉後重新開啟。\n"+kind;
+        status.Visible=true;status.BringToFront();
+        StopCompatibleVideo();
+        foreach(var scan in directoryScans.Values)scan.Dispose();
+        thumbCancel.Cancel();thumbCancel=new System.Threading.CancellationTokenSource();
+        if(!again)return;
+        BeginInvoke((Action)delegate{
+            if(closing)return;
+            try{
+                if(!browserGone){web.CoreWebView2.Reload();return;}
+                // The browser process is shared by the whole view: only a fresh window can replace it.
+                var line=new List<string>();foreach(string part in Environment.GetCommandLineArgs())line.Add("\""+part.TrimEnd('\\')+"\"");
+                line.RemoveAt(0);line.Add("--recovered");
+                Process.Start(new ProcessStartInfo(Application.ExecutablePath,String.Join(" ",line)){UseShellExecute=false});Close();
+            }catch(Exception error){Fail(error);}
+        });
+    }
+    // Seven daily slots that overwrite one another: nothing piles up and nothing is ever deleted.
+    string BackupFolder {get{return Path.Combine(Program.DataRoot,"backup");}}
+    void SaveBackup(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]),data=Convert.ToString(message["data"]);
+        string slot=message.ContainsKey("before")&&Equals(message["before"],true)?"還原前":((int)DateTime.Now.DayOfWeek).ToString();
+        Task.Run(()=>{
+            string problem=null;
+            try{
+                Program.Json.DeserializeObject(data);Directory.CreateDirectory(BackupFolder);
+                Program.WriteAtomic(Path.Combine(BackupFolder,"backup-"+slot+".json"),data);
+            }catch(Exception error){problem=error.Message;}
+            Reply(new{action="backup-result",requestId=request,success=problem==null,message=problem});
+        });
+    }
+    void ReadBackups(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]),wanted=message.ContainsKey("name")?Convert.ToString(message["name"]):null;
+        Task.Run(()=>{
+            var list=new List<object>();string data=null,problem=null;
+            try{
+                if(Directory.Exists(BackupFolder)){
+                    var files=new List<FileInfo>(new DirectoryInfo(BackupFolder).GetFiles("backup-*.json"));
+                    files.Sort((a,b)=>b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+                    foreach(var file in files){list.Add(new{name=file.Name,time=file.LastWriteTime.ToString("yyyy-MM-dd HH:mm"),size=file.Length});if(file.Name==wanted)data=File.ReadAllText(file.FullName,Encoding.UTF8);}
+                }
+                if(wanted!=null&&data==null)problem="找不到這份備份。";
+            }catch(Exception error){problem=error.Message;}
+            Reply(new{action="backup-result",requestId=request,success=problem==null,message=problem,backups=list,data=data});
+        });
+    }
+    void Reply(object message){if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{Post(message);});}catch(InvalidOperationException){}}
+    // The frame under the pointer on the seek bar: one key frame, one at a time, never written to disk.
+    System.Threading.CancellationTokenSource peekCancel=new System.Threading.CancellationTokenSource();
+    readonly System.Threading.SemaphoreSlim peekSlot=new System.Threading.SemaphoreSlim(1,1);
+    async Task SendVideoPeek(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]),data=null;
+        peekCancel.Cancel();peekCancel=new System.Threading.CancellationTokenSource();var cancel=peekCancel.Token;
+        try{
+            string source=ResolveVideo(message);double at=Bounded(message,"time",0,0,86400000);
+            await peekSlot.WaitAsync(cancel);
+            try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();byte[] image=await Task.Run(()=>CompatibleVideo.Thumbnail(EnginePath,source,cancel,at));if(image!=null)data=Convert.ToBase64String(image);}
+            finally{peekSlot.Release();}
+        }catch(Exception){}
+        Post(new{action="video-peek-result",requestId=request,data=data});
     }
     void Fail(Exception error) {
         if(testing) {File.WriteAllText(Path.Combine(Program.TestRoot,"error.txt"),error.ToString(),Encoding.UTF8);Environment.ExitCode=1;Close();}
         else {status.Text="無法開啟慢讀隨映。\n"+error.Message+"\n請確認 Microsoft Edge WebView2 執行環境可用。";status.Visible=true;status.BringToFront();}
     }
-    bool Trusted {get {return web.CoreWebView2!=null && web.CoreWebView2.Source==Origin+"index.html";}}
+    bool Trusted {get {return !browserGone&&web.CoreWebView2!=null && web.CoreWebView2.Source==Origin+"index.html";}}
     async void OnMessage(object sender,CoreWebView2WebMessageReceivedEventArgs e) {
         if(!Trusted || e.Source!=Origin+"index.html")return;
         try {
@@ -254,6 +402,16 @@ internal sealed class PlayerWindow : Form {
             }
             if((string)action=="read-media"){ReadMedia(message,kind);return;}
             if((string)action=="play-compatible-video"){await StartCompatibleVideo(message);return;}
+            if((string)action=="prepare-compatible-video"){await PrepareCompatibleVideo(message);return;}
+            if((string)action=="drop-compatible-video"){StopCompatibleVideo();return;}
+            if((string)action=="video-thumb"){await SendVideoThumb(message);return;}
+            if((string)action=="video-peek"){await SendVideoPeek(message);return;}
+            if((string)action=="cancel-video-peek"){peekCancel.Cancel();return;}
+            if((string)action=="forget-files"){selectedFiles.Remove(kind);return;}
+            if((string)action=="curtain"){CompatibleVideo.Curtain=message.ContainsKey("value")&&Equals(message["value"],true);if(CompatibleVideo.Curtain)foreach(var deck in new[]{compatibleVideo,standbyVideo,outgoingVideo})if(deck!=null)deck.Send("set_property","pause",true);return;}
+            if((string)action=="save-backup"){SaveBackup(message);return;}
+            if((string)action=="read-backups"){ReadBackups(message);return;}
+            if((string)action=="cancel-video-thumbs"){thumbCancel.Cancel();thumbCancel=new System.Threading.CancellationTokenSource();return;}
             if((string)action=="stop-compatible-video"){if(message.ContainsKey("session")&&Convert.ToString(message["session"])==compatibleSession)StopCompatibleVideo();return;}
             if((string)action=="compatible-video-rect"){SetSurfaceRect(message);return;}
             if((string)action=="compatible-video-command"){CompatibleCommand(message);return;}
@@ -316,9 +474,78 @@ internal sealed class PlayerWindow : Form {
     }
     static double Bounded(Dictionary<string,object> message,string key,double fallback,double min,double max){object value;double n;if(!message.TryGetValue(key,out value)||!Double.TryParse(Convert.ToString(value,System.Globalization.CultureInfo.InvariantCulture),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out n)||Double.IsNaN(n)||Double.IsInfinity(n))return fallback;return Math.Max(min,Math.Min(max,n));}
     void StopCompatibleVideo(){
-        var old=compatibleVideo;compatibleVideo=null;compatibleSession=null;
-        if(old!=null)videoStopping=Task.WhenAll(videoStopping,old.DisposeAsync());
+        var decks=new[]{compatibleVideo,standbyVideo,outgoingVideo};
+        compatibleVideo=standbyVideo=outgoingVideo=null;compatibleSession=null;pictureReady=false;
         HideSurface();
+        foreach(var deck in decks)Retire(deck);
+        videoSurface=idleSurface;
+    }
+    void Retire(CompatibleVideo deck){
+        if(deck==null)return;
+        deck.Notify=null;deck.Input=null;
+        var panel=deck.Surface;var stopped=deck.DisposeAsync();
+        videoStopping=Task.WhenAll(videoStopping,stopped);
+        if(panel==null)return;
+        panel.Visible=false;
+        // The panel owns mpv's window, so it goes only after the process has.
+        stopped.ContinueWith(t=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{Controls.Remove(panel);panel.Dispose();});}catch(InvalidOperationException){}});
+    }
+    CompatibleVideo NewDeck(Rectangle bounds){
+        var panel=new PicturePanel{BackColor=Color.Black,TabStop=false,Bounds=bounds,Input=PictureInput};
+        panel.MouseMove+=delegate{PictureInput("move");};
+        // Behind the web view, but really visible, so the decoder draws into it.
+        Controls.Add(panel);panel.SendToBack();
+        return new CompatibleVideo{Surface=panel};
+    }
+    void ShowPicture(CompatibleVideo player){
+        if(player!=compatibleVideo||pictureReady)return;
+        pictureReady=true;videoSurface=(PicturePanel)player.Surface;ApplySurface();
+        var old=outgoingVideo;outgoingVideo=null;Retire(old);
+    }
+    string ResolveVideo(Dictionary<string,object> message){
+        string path=Convert.ToString(message["path"]),key=message.ContainsKey("rootKey")?Convert.ToString(message["rootKey"]):"",source;
+        Dictionary<string,string> picked;
+        if(String.IsNullOrEmpty(key)&&selectedFiles.TryGetValue("video",out picked)&&picked.TryGetValue(path,out source)){}
+        else {string root;if(!roots.TryGetValue("video",out root)||key!=RootKey("video",root))throw new IOException("片庫已切換，請重新選取影片。");source=MediaFileActions.Resolve(root,path,VerifiedDirCache("video"));}
+        string ext=Path.GetExtension(source);
+        if(!File.Exists(source)||String.IsNullOrEmpty(ext)||!VideoExtensions.Contains(ext))throw new IOException("不是支援的本機影片。");
+        return source;
+    }
+    static string EnginePath {get{return Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"engine","mpv.exe");}}
+    async Task FlushPage(){
+        // The length table goes to a database that needs a moment to commit.
+        if(await Script("saveProgress(true);persist();flushProgress();lengthsTimer?(saveLengths(),1):0")=="1")await Task.Delay(250);
+    }
+    async Task SendVideoThumb(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]),data=null;var cancel=thumbCancel.Token;bool skipped=false,missing=false;double seconds=0;
+        try{
+            string source=ResolveVideo(message);
+            await thumbSlots.WaitAsync(cancel);
+            try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();byte[] image=await Task.Run(()=>CompatibleVideo.Cover(EnginePath,source,cancel,out seconds));if(image!=null)data=Convert.ToBase64String(image);else missing=await Task.Run(()=>!File.Exists(source));}
+            finally{thumbSlots.Release();}
+        }catch(OperationCanceledException){skipped=true;}catch(IOException){missing=true;}catch(Exception){}
+        Post(new{action="video-thumb-result",requestId=request,data=data,seconds=seconds,missing=missing,cancelled=skipped||cancel.IsCancellationRequested});
+    }
+    string ControlsFile(){
+        string controls=Path.Combine(Program.DataRoot,"compatible-input.conf");
+        if(!inputWritten){if(!File.Exists(controls)||File.ReadAllText(controls)!=CompatibleInput)File.WriteAllText(controls,CompatibleInput,new UTF8Encoding(false));inputWritten=true;}
+        return controls;
+    }
+    // Opens the neighbouring video paused underneath the current one, with a small buffer.
+    async Task PrepareCompatibleVideo(Dictionary<string,object> message){
+        if(closing||compatibleVideo!=null&&!pictureReady)return;
+        CompatibleVideo player=null;
+        try{
+            string source=ResolveVideo(message);double start=Bounded(message,"start",0,0,86400000);
+            bool smooth=message.ContainsKey("smooth")&&Equals(message["smooth"],true);
+            if(standbyVideo!=null&&standbyVideo.Source==source&&standbyVideo.Smooth==smooth)return;
+            var old=standbyVideo;standbyVideo=null;Retire(old);
+            // Resuming a transport stream takes a second seek; let it load normally.
+            if(compatibleVideo!=null&&source==compatibleVideo.Source||CompatibleVideo.IsTransportStream(source)&&start>.5)return;
+            standbyVideo=player=NewDeck(compatibleVideo!=null?videoSurface.Bounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));
+            var failed=player;player.Notify=ev=>{if(ev!="closed"||closing||IsDisposed)return;try{BeginInvoke((Action)delegate{if(standbyVideo==failed){standbyVideo=null;Retire(failed);}});}catch(InvalidOperationException){}};
+            await (player.Ready=player.Start(EnginePath,source,ControlsFile(),start,Bounded(message,"volume",100,0,100),Bounded(message,"speed",1,.25,4),testing,player.Surface.Handle.ToInt64(),embedTest,smooth,true));
+        }catch(Exception){if(player!=null&&standbyVideo==player){standbyVideo=null;Retire(player);}}
     }
     void HideSurface(){
         if(!videoSurface.Visible)return;
@@ -331,20 +558,52 @@ internal sealed class PlayerWindow : Form {
         // The first rect arrives just before play, so remember it until that session exists.
         surfaceSession=session;
         surfaceBounds=new Rectangle((int)Math.Round(Bounded(message,"x",0,-20000,20000)*dpr),(int)Math.Round(Bounded(message,"y",0,-20000,20000)*dpr),(int)Math.Round(Bounded(message,"width",0,0,20000)*dpr),(int)Math.Round(Bounded(message,"height",0,0,20000)*dpr));
+        int barBottom=(int)Math.Ceiling(Bounded(message,"barBottom",0,0,20000)*dpr);
+        surfaceBar=barBottom>0?new Rectangle(0,0,ClientSize.Width,barBottom):Rectangle.Empty;
+        surfaceDock=barBottom>0?new Rectangle(
+            (int)Math.Floor(Bounded(message,"dockX",0,-20000,20000)*dpr),
+            (int)Math.Floor(Bounded(message,"dockY",0,-20000,20000)*dpr),
+            (int)Math.Ceiling(Bounded(message,"dockW",0,0,20000)*dpr)+1,
+            (int)Math.Ceiling(Bounded(message,"dockH",0,0,20000)*dpr)+1):Rectangle.Empty;
+        surfacePeek=Bounded(message,"peekW",0,0,20000)>0?new Rectangle(
+            (int)Math.Floor(Bounded(message,"peekX",0,-20000,20000)*dpr),
+            (int)Math.Floor(Bounded(message,"peekY",0,-20000,20000)*dpr),
+            (int)Math.Ceiling(Bounded(message,"peekW",0,0,20000)*dpr)+1,
+            (int)Math.Ceiling(Bounded(message,"peekH",0,0,20000)*dpr)+1):Rectangle.Empty;
+        surfaceOverlay=message.ContainsKey("overlay")&&Equals(message["overlay"],true);
         surfaceVisible=message.ContainsKey("visible")&&message["visible"] is bool&&(bool)message["visible"];
         ApplySurface();
     }
     void ApplySurface(){
         if(compatibleVideo==null||surfaceSession!=compatibleSession)return;
+        // Until the new picture is ready the previous one stays on screen.
+        if(!pictureReady){compatibleVideo.Surface.Bounds=surfaceBounds;if(outgoingVideo==null)return;}
         bool show=surfaceVisible&&surfaceBounds.Width>0&&surfaceBounds.Height>0;
-        if(show){videoSurface.Bounds=surfaceBounds;videoSurface.Visible=true;videoSurface.BringToFront();}
+        if(show){
+            videoSurface.Bounds=surfaceBounds;
+            Region mask=null;
+            bool controls=(full||surfaceOverlay)&&!surfaceBar.IsEmpty;
+            if(controls||!surfacePeek.IsEmpty){
+                mask=new Region(new Rectangle(Point.Empty,surfaceBounds.Size));
+                foreach(var hole in new Rectangle[]{controls?surfaceBar:Rectangle.Empty,controls?surfaceDock:Rectangle.Empty,surfacePeek}){
+                    if(hole.IsEmpty)continue;
+                    Rectangle local=hole;
+                    local.Offset(-surfaceBounds.Left,-surfaceBounds.Top);
+                    mask.Exclude(local);
+                }
+            }
+            lastPicturePoint=Cursor.Position;
+            videoSurface.Region=mask;
+            videoSurface.Visible=true;videoSurface.BringToFront();
+        }
         else HideSurface();
     }
     void CompatibleCommand(Dictionary<string,object> message){
         var player=compatibleVideo;
         if(player==null||!message.ContainsKey("session")||Convert.ToString(message["session"])!=compatibleSession||!message.ContainsKey("command"))return;
         string command=Convert.ToString(message["command"]);
-        if(command=="toggle-pause"){player.Send("cycle","pause");return;}
+        if(command=="toggle-pause"){if(!CompatibleVideo.Curtain)player.Send("cycle","pause");return;}
+        if(command=="pause"){player.Send("set_property","pause",true);return;}
         double value=Bounded(message,"value",Double.MinValue,-86400000,86400000);
         if(value==Double.MinValue)return;
         if(command=="seek-relative")player.Send("seek",Math.Max(-600,Math.Min(600,value)),"relative+exact");
@@ -353,33 +612,51 @@ internal sealed class PlayerWindow : Form {
         else if(command=="speed")player.Send("set_property","speed",Math.Max(.25,Math.Min(4,value)));
     }
     // Every key and click on the picture goes back to the page, which owns the behaviour.
-    const string CompatibleInput="s script-message slowread-key KeyS\nS script-message slowread-key KeyS\nRIGHT repeatable script-message slowread-key ArrowRight\nLEFT repeatable script-message slowread-key ArrowLeft\nUP script-message slowread-key ArrowUp\nDOWN script-message slowread-key ArrowDown\nSPACE script-message slowread-key Space\nENTER script-message slowread-key Enter\nKP_ENTER script-message slowread-key NumpadEnter\nESC script-message slowread-key Escape\nF11 script-message slowread-key F11\nMBTN_BACK script-message slowread-key BrowserBack\nMBTN_LEFT script-message slowread-mouse click\nMBTN_LEFT_DBL script-message slowread-mouse dblclick\nMOUSE_MOVE script-message slowread-mouse move\nWHEEL_UP ignore\nWHEEL_DOWN ignore\n";
+    const string CompatibleInput="s script-message slowread-key KeyS\nS script-message slowread-key KeyS\nRIGHT repeatable script-message slowread-key ArrowRight\nLEFT repeatable script-message slowread-key ArrowLeft\nUP script-message slowread-key ArrowUp\nDOWN script-message slowread-key ArrowDown\nSPACE script-message slowread-key Space\nENTER script-message slowread-key Enter\nKP_ENTER script-message slowread-key NumpadEnter\nESC script-message slowread-key Escape\nF11 script-message slowread-key F11\n1 script-message slowread-key Digit1\n2 script-message slowread-key Digit2\n3 script-message slowread-key Digit3\n4 script-message slowread-key Digit4\n5 script-message slowread-key Digit5\n6 script-message slowread-key Digit6\n7 script-message slowread-key Digit7\n8 script-message slowread-key Digit8\n9 script-message slowread-key Digit9\nKP1 script-message slowread-key Numpad1\nKP2 script-message slowread-key Numpad2\nKP3 script-message slowread-key Numpad3\nKP4 script-message slowread-key Numpad4\nKP5 script-message slowread-key Numpad5\nKP6 script-message slowread-key Numpad6\nKP7 script-message slowread-key Numpad7\nKP8 script-message slowread-key Numpad8\nKP9 script-message slowread-key Numpad9\nf script-message slowread-key KeyF\nF script-message slowread-key KeyF\ng script-message slowread-key KeyG\nG script-message slowread-key KeyG\nx script-message slowread-key KeyX\nX script-message slowread-key KeyX\nz script-message slowread-key KeyZ\nZ script-message slowread-key KeyZ\np script-message slowread-key KeyP\nP script-message slowread-key KeyP\nDEL script-message slowread-key Delete\nF9 script-message slowread-key F9\nMBTN_BACK script-message slowread-key BrowserBack\nMBTN_LEFT script-message slowread-mouse click\nMBTN_LEFT_DBL script-message slowread-mouse dblclick\nMOUSE_MOVE script-message slowread-mouse move\nWHEEL_UP ignore\nWHEEL_DOWN ignore\n";
     async Task StartCompatibleVideo(Dictionary<string,object> message){
-        string session=Convert.ToString(message["session"]);
+        string session=Convert.ToString(message["session"]);bool adopted=false;
         try{
-            string path=Convert.ToString(message["path"]),key=Convert.ToString(message["rootKey"]),source;
-            Dictionary<string,string> picked;
-            if(String.IsNullOrEmpty(key)&&selectedFiles.TryGetValue("video",out picked)&&picked.TryGetValue(path,out source)){}
-            else {string root;if(!roots.TryGetValue("video",out root)||key!=RootKey("video",root))throw new IOException("片庫已切換，請重新選取影片。");source=MediaFileActions.Resolve(root,path,VerifiedDirCache("video"));}
-            string ext=Path.GetExtension(source);
-            if(!File.Exists(source)||String.IsNullOrEmpty(ext)||!VideoExtensions.Contains(ext))throw new IOException("不是支援的本機影片。");
-            StopCompatibleVideo();
-            compatibleSession=session;var player=new CompatibleVideo();compatibleVideo=player;
-            string controls=Path.Combine(Program.DataRoot,"compatible-input.conf");
-            if(!inputWritten||!File.Exists(controls)){File.WriteAllText(controls,CompatibleInput,new UTF8Encoding(false));inputWritten=true;}
+            string source=ResolveVideo(message);
+            double start=Bounded(message,"start",0,0,86400000),volume=Bounded(message,"volume",100,0,100),speed=Bounded(message,"speed",1,.25,4);
+            bool smooth=message.ContainsKey("smooth")&&Equals(message["smooth"],true);
+            // Keep whatever is on screen, paused, until the new video has a picture.
+            if(compatibleVideo!=null){
+                if(pictureReady){Retire(outgoingVideo);outgoingVideo=compatibleVideo;outgoingVideo.Notify=null;outgoingVideo.Input=null;outgoingVideo.Send("set_property","pause",true);}
+                else Retire(compatibleVideo);
+            }
+            var player=standbyVideo;standbyVideo=null;
+            bool prepared=player!=null&&player.Source==source&&player.Smooth==smooth&&!player.Exited;
+            if(!prepared){Retire(player);player=NewDeck(surfaceBounds.Width>0?surfaceBounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));}
+            compatibleVideo=player;compatibleSession=session;pictureReady=false;adopted=true;
+            if(outgoingVideo==null)videoSurface=(PicturePanel)player.Surface;
             player.Notify=ev=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{
                 if(compatibleVideo!=player||closing)return;
+                if(ev=="shown")ShowPicture(player);
                 Post(new{action="compatible-video-state",session=session,@event=ev,time=player.Position,duration=player.Duration,volume=player.Volume,paused=player.Paused,message=player.Failure});
-                if(ev=="closed"||ev=="ended")StopCompatibleVideo();
+                // After a natural end the last picture stays until the page opens the next video or closes.
+                if(ev=="closed")StopCompatibleVideo();
             });}catch(InvalidOperationException){}};
             player.Input=(type,value)=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{
                 if(compatibleVideo!=player||closing)return;
-                if(type=="mouse"&&value=="move"){if((DateTime.UtcNow-lastMouseMove).TotalMilliseconds<150)return;lastMouseMove=DateTime.UtcNow;}
+                if(type=="mouse"){PictureInput(value);return;}
                 Post(new{action="compatible-video-input",session=session,type=type,value=value});
             });}catch(InvalidOperationException){}};
             ApplySurface();
-            await player.Start(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"engine","mpv.exe"),source,controls,Bounded(message,"start",0,0,86400000),Bounded(message,"volume",100,0,100),Bounded(message,"speed",1,.25,4),testing,videoSurface.Handle.ToInt64(),embedTest,message.ContainsKey("smooth")&&Equals(message["smooth"],true));
-        }catch(Exception error){if(compatibleSession==session)StopCompatibleVideo();Post(new{action="compatible-video-state",session=session,@event="error",message=error.Message});}
+            if(prepared){
+                // It may still be connecting; commands sent before that would be lost.
+                if(player.Ready!=null)await player.Ready;
+                if(closing||compatibleVideo!=player)return;
+                if(player.Exited)throw new IOException(player.Failure??"相容播放核心已中斷，請再開啟一次。");
+                player.Release(start,volume,speed);
+                player.Notify("started");
+                if(player.FirstFrame)player.Notify("shown");
+            }else await player.Start(EnginePath,source,ControlsFile(),start,volume,speed,testing,player.Surface.Handle.ToInt64(),embedTest,smooth);
+            // Never leave the old picture up if the decoder cannot say when it is ready.
+            var uncover=Task.Delay(5000).ContinueWith(t=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{ShowPicture(player);});}catch(InvalidOperationException){}});
+        }catch(Exception error){
+            // Before the new video took over, the page had already let go of the old one: end that too.
+            if(!adopted||compatibleSession==session)StopCompatibleVideo();
+            Post(new{action="compatible-video-state",session=session,@event="error",message=error.Message});}
     }
     void SendDirectory(string folder,string kind,bool remember=true) {
         if(!Trusted)return;
@@ -388,8 +665,24 @@ internal sealed class PlayerWindow : Form {
         if(remember&&!testing){roots[kind]=folder;Program.WriteAtomic(Path.Combine(Program.DataRoot,"library-roots.json"),Program.Json.Serialize(roots));}
         DirectoryScan prior;if(directoryScans.TryGetValue(kind,out prior))prior.Dispose();var scan=new DirectoryScan();directoryScans[kind]=scan;
         scan.PublishJson=json=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{DirectoryScan current;if(closing||!directoryScans.TryGetValue(kind,out current)||current!=scan)return;web.CoreWebView2.PostWebMessageAsJson(json);});}catch(InvalidOperationException){}};
-        web.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(new{action="native-folder",kind=kind,rootKey=key,rootPath=folder,scanId=scan.Id,excludedFolder=ExcludedFolder(folder)}),new List<object>{handle});
+        web.CoreWebView2.PostWebMessageAsJson(Program.Json.Serialize(new{action="native-folder",kind=kind,rootKey=key,rootPath=folder,scanId=scan.Id,rotational=SeekPenalty(folder),excludedFolder=ExcludedFolder(folder)}),new List<object>{handle});
         scan.Start(folder,ExcludedFolder(folder)!=null?archiveRoot:null,kind);
+    }
+    [StructLayout(LayoutKind.Sequential)] struct StorageQuery {public int Property,Type;public int Extra;}
+    [StructLayout(LayoutKind.Sequential)] struct SeekPenaltyResult {public uint Version,Size;public byte Penalty;}
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device,uint code,ref StorageQuery input,int inputSize,out SeekPenaltyResult output,int outputSize,out int returned,IntPtr overlapped);
+    // Asks the drive whether seeking is expensive. Unknown (network, some USB) counts as yes.
+    static bool SeekPenalty(string folder){
+        try{
+            string root=Path.GetPathRoot(folder);
+            if(root==null||root.Length<2||root[1]!=':')return true;
+            using(var device=CreateFile("\\\\.\\"+root.Substring(0,2),0,3,IntPtr.Zero,3,0,IntPtr.Zero)){
+                if(device.IsInvalid)return true;
+                var query=new StorageQuery{Property=7};SeekPenaltyResult result;int returned;
+                return !DeviceIoControl(device,0x2D1400,ref query,Marshal.SizeOf(typeof(StorageQuery)),out result,Marshal.SizeOf(typeof(SeekPenaltyResult)),out returned,IntPtr.Zero)||result.Penalty!=0;
+            }
+        }catch{return true;}
     }
     void SendFiles(string[] files,string kind) {
         if(!Trusted)return;
@@ -405,7 +698,10 @@ internal sealed class PlayerWindow : Form {
             string relative=Convert.ToString(message["path"]),key=Convert.ToString(message["rootKey"]),source;
             bool directory=kind=="comic";
             Dictionary<string,string> picked;
-            if(String.IsNullOrEmpty(key)&&!directory&&selectedFiles.TryGetValue(kind,out picked)&&picked.TryGetValue(relative,out source)){}
+            if(String.IsNullOrEmpty(key)&&!directory&&selectedFiles.TryGetValue(kind,out picked)&&picked.TryGetValue(relative,out source)){
+                // A dropped file has no path. Another file picked earlier under the same name is not it.
+                if(!message.ContainsKey("sourcePath")||!String.Equals(Convert.ToString(message["sourcePath"]),source,StringComparison.OrdinalIgnoreCase))throw new IOException("無法確認這個檔案的原始位置。請改用「開啟資料夾」再操作。");
+            }
             else {string root;if(!roots.TryGetValue(kind,out root)||key!=RootKey(kind,root))throw new IOException("書庫已切換，請重新開啟項目後操作。");source=MediaFileActions.Resolve(root,relative);}
             if(directory?!Directory.Exists(source):!File.Exists(source))throw new IOException("原項目已不存在，或項目類型不符。");
             string destination=null;bool sourceKept=false,copied=false;
@@ -415,7 +711,12 @@ internal sealed class PlayerWindow : Form {
             if(action!="archive-item"&&directory&&archiveRoot!=null&&MediaFileActions.Within(archiveRoot,source))throw new IOException("封存資料夾在這個項目裡面，刪除會連封存內容一起移走。請先更改封存資料夾。");
             // mpv holds the file open until its process is gone.
             StopCompatibleVideo();
-            await Task.WhenAny(videoStopping,Task.Delay(2500));
+            mutatingSource=source;peekCancel.Cancel();thumbCancel.Cancel();thumbCancel=new System.Threading.CancellationTokenSource();
+            int idle=0;while(idle<ThumbSlots&&await thumbSlots.WaitAsync(4000))idle++;
+            if(idle>0)thumbSlots.Release(idle);
+            bool peekIdle=await peekSlot.WaitAsync(4000);if(peekIdle)peekSlot.Release();
+            var stopping=videoStopping;
+            if(idle<ThumbSlots||!peekIdle||await Task.WhenAny(stopping,Task.Delay(6000))!=stopping)throw new IOException("影片核心還沒放開檔案，原檔沒有動。請稍後再試一次。");
             if(closing)return;
             if(action=="archive-item"){
                 string group=message.ContainsKey("group")?Convert.ToString(message["group"]):null;
@@ -447,10 +748,16 @@ internal sealed class PlayerWindow : Form {
             }
             Post(new{action="native-mutation-result",requestId=request,success=true,source=source,destination=destination,copied=copied,sourceKept=sourceKept});
         }catch(Exception error){Post(new{action="native-mutation-result",requestId=request,success=false,message=error.Message});}
+        finally{mutatingSource=null;}
     }
     void SetFullscreen(bool value) {
         if(full==value)return;full=value;
-        if(value) {normalBounds=Bounds;normalState=WindowState;WindowState=FormWindowState.Normal;FormBorderStyle=FormBorderStyle.None;if(!testing)Bounds=Screen.FromControl(this).Bounds;}
+        if(value) {
+            var screen=Screen.FromControl(this).Bounds;
+            normalState=WindowState;normalBounds=WindowState==FormWindowState.Normal?Bounds:RestoreBounds;
+            WindowState=FormWindowState.Normal;FormBorderStyle=FormBorderStyle.None;
+            if(!testing)Bounds=screen;
+        }
         else {FormBorderStyle=FormBorderStyle.Sizable;Bounds=normalBounds;WindowState=normalState;}
     }
     async Task<string> Script(string script) {return await web.CoreWebView2.ExecuteScriptAsync(script);}
@@ -458,6 +765,105 @@ internal sealed class PlayerWindow : Form {
         var watch=Stopwatch.StartNew();while(watch.ElapsedMilliseconds<15000) {if(await Script("Boolean("+condition+")")=="true")return;await Task.Delay(60);}
         throw new Exception("驗證逾時："+condition+"\n"+await Script("JSON.stringify(window.previewAPI ? {summary:previewAPI.summary(),metrics:previewAPI.metrics(),grid:document.getElementById('grid').innerHTML,mediaWorking:mediaWorking,thumbWorking:thumbWorking,thumbError:state.items[0]?.thumbError,readerError:document.getElementById('toast').textContent,firstPath:state.current?.pages?.[0]?.path,handleName:state.current?.pages?.[0]?.rootHandle?.name}:null)"));
     }
+    [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr parent,Point point,uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr target,int msg,IntPtr key,IntPtr pos);
+    void TestPictureClick(bool twice){
+        var point=new Point(videoSurface.Width/2,videoSurface.Height/2);
+        // Walk from the form, skipping invisible, disabled and transparent
+        // children. Never target the decoder with an artificial keypress.
+        var client=new Point(videoSurface.Left+point.X,videoSurface.Top+point.Y);
+        var target=ChildWindowFromPointEx(Handle,client,7);
+        if(target!=videoSurface.Handle||ChildWindowFromPointEx(target,point,7)!=target)
+            throw new Exception("Picture click target is not the player panel");
+        var xy=new IntPtr(point.X|(point.Y<<16));
+        SendMessage(target,0x201,new IntPtr(1),xy);
+        SendMessage(target,0x202,IntPtr.Zero,xy);
+        if(twice){
+            SendMessage(target,0x203,new IntPtr(1),xy);
+            SendMessage(target,0x202,IntPtr.Zero,xy);
+        }
+    }
+    async Task ControlSelfTest(){
+        try{
+            await Wait("window.previewAPI && state.items.length===6");
+            bool second=await Script("localStorage.getItem('control-test')==='ok'")=="true";
+            if(!second){
+                await Script("document.querySelector('#grid .group-edit').click();$('collectionName').value='Test';$('collectionCreate').requestSubmit();$('collectionKind').value='tag';$('collectionName').value='Tag';$('collectionCreate').requestSubmit();$('collectionDone').click()");
+            }
+            await Wait("collections.length===2 && collections[0].keys.size>=1");
+            await Script("$('collectionManager').click();document.querySelector('#collectionList .collection-row button').click()");
+            await Wait("filtered().length===1");
+            await Script("$('upCollection').click();$('listLayout').click();$('showFolders').click();document.querySelector('#folderGrid .shelf-folder').click()");
+            await Wait("filtered().length===1 && $('grid').classList.contains('list-mode')");
+            await Script("$('upCollection').click()");
+            await Wait("shelfItems.length===5 && $('folderGrid').children.length===1");
+            await Script("(()=>{const b=$('grid').querySelectorAll('[data-open]');b[4].dispatchEvent(new MouseEvent('click',{bubbles:true,ctrlKey:true}));b[1].dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))})()");
+            await Wait("selectedWorks.size===4 && !selectedWorks.has(shelfItems[0].id) && $('viewer').hidden");
+            await Script("$('cancelSelection').click()");
+            await Script("$('showFolders').click();$('coverLayout').click()");
+            await Wait("filtered().length===6 && !$('grid').hidden");
+            await Script("$('collectionManager').click();document.querySelector('#collectionList .collection-row button').click()");
+            await Wait("filtered().length===1 && collectionId!==''");
+            await Script("switchKind('video');state.smooth=false");
+            await Wait("!collectionId && collections.length===0 && groupIndex().size===0");
+            await Script("switchKind('novel')");
+            await Wait("collections.length===0 && groupIndex().size===0");
+            await Script("switchKind('comic')");
+            await Wait("collections.length===2 && !collectionId && filtered().length===6");
+            await Script("switchKind('video');state.smooth=false");
+            if(second)await Wait("state.step===7.5 && $('quickStep').value==='7.5' && $('step').value==='7.5'");
+            await OpenOnly(Path.Combine(Program.TestRoot,"fixture.mp4"));
+            await Wait("video && video.readyState>=2");
+            if(!second)await Script("$('quickStep').value='7.5';$('quickStep').dispatchEvent(new Event('input'))");
+            await Script("$('viewer').querySelector('[data-action=fullscreen]').click();$('videoSeek').focus()");
+            await Until(()=>full,"MP4 host fullscreen");
+            await Wait("$('viewer').classList.contains('cinema') && video.getBoundingClientRect().height===innerHeight && getComputedStyle($('viewHint')).visibility==='hidden'");
+            await Script("video.pause();video.click()");
+            await Wait("!video.paused");
+            await Script("video.click()");
+            await Wait("video.paused");
+            await Script("video.currentTime=1;resetSeek();seek(1)");
+            await Wait("Math.abs(video.currentTime-8.5)<0.4 && $('quickStep').value==='7.5' && $('step').value==='7.5'");
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",Program.Json.Serialize(new{type="mousePressed",x=700,y=400,button="back",buttons=8,clickCount=1}));
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",Program.Json.Serialize(new{type="mouseReleased",x=700,y=400,button="back",buttons=0,clickCount=1}));
+            await Wait("$('viewer').hidden && !video");
+            await Script("switchKind('comic');switchKind('video')");
+            await Wait("state.step===7.5 && $('quickStep').value==='7.5'");
+            await Script("state.smooth=true");embedTest=true;
+            await OpenOnly(Path.Combine(Program.TestRoot,"fixture.mkv"));
+            await Loaded("mpv");
+            await Wait("compatibleSession && compatibleSession.duration>15");
+            await Task.Delay(350);
+            double start=compatibleVideo.Position;
+            compatibleVideo.Send("keypress","RIGHT");
+            await Until(()=>Math.Abs(compatibleVideo.Position-start-7.5)<.6,"mpv step");
+            await Script("$('viewer').querySelector('[data-action=fullscreen]').click()");
+            await Until(()=>full&&videoSurface.Region!=null&&videoSurface.Height>=ClientSize.Height-2,"mpv overlay");
+            await Script("$('videoPlay').focus();showChrome()");
+            await Wait("$('viewer').classList.contains('cinema')");
+            await Until(()=>videoSurface.Region==null&&videoSurface.Height>=ClientSize.Height-2,"full height after idle");
+            TestPictureClick(false);await Until(()=>!compatibleVideo.Paused,"picture click play");
+            TestPictureClick(false);await Until(()=>compatibleVideo.Paused,"picture click pause");
+            TestPictureClick(true);await Until(()=>!full,"picture double click exit");
+            await Task.Delay(SystemInformation.DoubleClickTime+150);
+            if(!compatibleVideo.Paused)throw new Exception("double click changed pause");
+            TestPictureClick(true);await Until(()=>full,"picture double click enter");
+            await Wait("$('viewer').classList.contains('cinema')");
+            await Until(()=>videoSurface.Region==null,"paused fullscreen idle");if(!compatibleVideo.Paused)throw new Exception("double click resumed video");
+            compatibleVideo.Send("keypress","MBTN_BACK");
+            await Wait("$('viewer').hidden");
+            await Until(()=>!full&&compatibleVideo==null&&!videoSurface.Visible,"mpv back");
+            await Script("openItem(state.items[0].id)");
+            await Loaded("mpv app command");
+            await Task.Delay(300);
+            var command=Message.Create(Handle,0x319,Handle,new IntPtr(1<<16));WndProc(ref command);
+            await Wait("$('viewer').hidden && !compatibleSession");
+            await Script("localStorage.setItem('control-test','ok');persist()");
+            File.WriteAllText(Path.Combine(Program.TestRoot,"result.json"),Program.Json.Serialize(new{passed=true,restart=second,step=7.5,mpv=true,webview=true,groups=true,appCommand=true,pictureHitTest=true,doubleClick=true,idleReentry=true}),Encoding.UTF8);
+            Close();
+        }catch(Exception ex){Fail(ex);}
+    }
+
     async Task SelfTest() {
         try {
             await Wait("window.previewAPI && previewAPI.summary().items===6");
@@ -500,9 +906,9 @@ internal sealed class PlayerWindow : Form {
             await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",Program.Json.Serialize(new{type="mousePressed",x=700,y=400,button="back",buttons=8,clickCount=1}));
             await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",Program.Json.Serialize(new{type="mouseReleased",x=700,y=400,button="back",buttons=0,clickCount=1}));
             await Wait("document.getElementById('viewer').hidden && previewAPI.summary().items===2");results["mouseBackComicToLibrary"]=true;
-            await Script("document.querySelector('[data-action=exit-viewer]').click();document.querySelector('[data-kind=video]').click();document.querySelector('[data-action=files]').click()");
+            await Script("document.querySelector('[data-action=exit-viewer]').click();document.querySelector('[data-kind=video]').click();state.smooth=false;persist();document.querySelector('[data-action=files]').click()");
             await Wait("previewAPI.summary().kind==='video' && previewAPI.summary().items===1");
-            await Wait("document.querySelector('#grid img.ready') && document.querySelector('#grid img.ready').naturalWidth===360");results["actualVideoThumbnail"]=true;
+            await Wait("document.querySelector('#grid img.ready') && document.querySelector('#grid img.ready').naturalWidth===480");results["actualVideoThumbnail"]=true;
             await Script("document.querySelector('#grid [data-open]').click()");
             await Wait("document.querySelector('video') && document.querySelector('video').readyState>=2");
             await Script("document.getElementById('favoriteCurrent').click()");await Wait("isFavorite(state.current)");string videoFavoriteKey=await Script("favoriteKey(state.current)");results["videoFavoriteToggle"]=true;
@@ -518,7 +924,7 @@ internal sealed class PlayerWindow : Form {
             await Script("document.querySelector('video').dispatchEvent(new MouseEvent('click',{bubbles:true}))");
             await Wait("document.querySelector('video').paused");results["clickVideoPlayPause"]=true;
 
-            await Script("document.getElementById('stage').focus()");await Task.Delay(2600);results["autoHide"]=await Script("document.getElementById('viewer').classList.contains('cinema')")=="true";
+            await Script("document.getElementById('stage').focus()");await Task.Delay(5350);results["autoHide"]=await Script("document.getElementById('viewer').classList.contains('cinema')")=="true";
             await Script("document.querySelector('video').pause();document.querySelector('video').currentTime=5;document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',code:'ArrowRight',bubbles:true}))");
             await Wait("Math.abs(document.querySelector('video').currentTime-7.5)<.3 && document.getElementById('viewer').classList.contains('cinema')");
             await Script("document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',code:'ArrowLeft',bubbles:true}))");
@@ -718,7 +1124,7 @@ internal sealed class PlayerWindow : Form {
             return false;
         },"mpv child window inside the panel");
         if(VisibleTopWindows(compatibleVideo.ProcessId)!=0)throw new Exception("mpv opened its own top-level window");
-        if(!videoSurface.Visible)throw new Exception("Video panel hidden");
+        await Until(()=>pictureReady&&videoSurface.Visible,"video panel shown");
         var slot=(Dictionary<string,object>)Program.Json.DeserializeObject(await Script("(()=>{const r=document.getElementById('nativeVideoSlot').getBoundingClientRect();return{x:r.left*devicePixelRatio,y:r.top*devicePixelRatio,w:r.width*devicePixelRatio,h:r.height*devicePixelRatio}})()"));
         if(Math.Abs(Convert.ToDouble(slot["x"])-videoSurface.Left)>2||Math.Abs(Convert.ToDouble(slot["y"])-videoSurface.Top)>2||Math.Abs(Convert.ToDouble(slot["w"])-videoSurface.Width)>2||Math.Abs(Convert.ToDouble(slot["h"])-videoSurface.Height)>2)throw new Exception("Panel does not match the stage: "+videoSurface.Bounds);
         results["videoEmbeddedInMainWindow"]=new{panel=videoSurface.Bounds.ToString(),client=ClientSize.ToString()};
@@ -749,7 +1155,7 @@ internal sealed class PlayerWindow : Form {
         await Wait("document.getElementById('viewer').classList.contains('cinema')");
         await Until(()=>videoSurface.Height>=ClientSize.Height-2,"fullscreen idle video fills the window");
         compatibleVideo.Send("keypress","MOUSE_MOVE");await Task.Delay(100);
-        await Script("showChrome()");await Until(()=>videoSurface.Height<ClientSize.Height-100,"controls get their own space");
+        await Script("showChrome()");await Until(()=>videoSurface.Region!=null&&videoSurface.Height>=ClientSize.Height-2,"floating controls without shrinking video");
         results["fullscreenPanelFollowsControls"]=true;
         compatibleVideo.Send("keypress","ESC");await Until(()=>!full&&compatibleVideo!=null,"ESC leaves fullscreen first");
         await Wait("!document.getElementById('viewer').hidden");
@@ -772,12 +1178,27 @@ internal sealed class PlayerWindow : Form {
         await Task.Delay(500);compatibleVideo.Send("keypress","DOWN");await Wait("state.current.id!=="+first);await Loaded("next video");
         await Task.Delay(500);compatibleVideo.Send("keypress","UP");await Wait("state.current.id==="+first);await Loaded("previous video");
         await Until(()=>videoSurface.Visible,"panel visible after switching");
+        // The neighbour is decoded underneath; switching uncovers it and never hides the picture.
+        await Until(()=>pictureReady&&standbyVideo!=null&&standbyVideo.FirstFrame,"neighbour prepared");
+        int preparedPid=standbyVideo.ProcessId,playingPid=compatibleVideo.ProcessId;
+        if(!standbyVideo.Paused||standbyVideo.Position>.5)throw new Exception("Prepared video is running");
+        bool uncovered=true;var switching=Stopwatch.StartNew();
+        await Script("adjacent(state.current.id==="+first+"?1:-1)");
+        while(compatibleVideo==null||compatibleVideo.ProcessId!=preparedPid||!pictureReady){if(!videoSurface.Visible)uncovered=false;if(switching.ElapsedMilliseconds>5000)throw new Exception("Prepared video was not used");await Task.Delay(5);}
+        if(!uncovered||!videoSurface.Visible)throw new Exception("Picture disappeared during the switch");
+        results["preparedSwitchMilliseconds"]=switching.ElapsedMilliseconds;
+        await Until(()=>{try{using(var process=Process.GetProcessById(playingPid))return process.HasExited;}catch(ArgumentException){return true;}},"previous decoder exits");
+        // Two switches in a row, before the next neighbour can be ready.
+        await Script("adjacent(1);adjacent(-1)");await Until(()=>pictureReady&&videoSurface.Visible&&outgoingVideo==null,"rapid switching settles");
+        await Until(()=>standbyVideo!=null&&standbyVideo.FirstFrame,"neighbour prepared again");int idlePid=standbyVideo.ProcessId;
         results["embeddedUpDownSwitchesVideo"]=true;
         bool favorite=(await Script("isFavorite(state.current)"))=="true";
         await Script("document.getElementById('favoriteCurrent').click()");await Wait("isFavorite(state.current)==="+(favorite?"false":"true"));
         await Script("document.getElementById('favoriteCurrent').click()");await Wait("isFavorite(state.current)==="+(favorite?"true":"false"));
         results["embeddedFavoriteToggle"]=true;
         await Script("closeViewer()");await Until(()=>compatibleVideo==null&&!videoSurface.Visible,"viewer closed");
+        await Until(()=>{try{using(var process=Process.GetProcessById(idlePid))return process.HasExited;}catch(ArgumentException){return true;}},"prepared decoder exits");
+        results["preparedVideoReleasedOnClose"]=true;
         embedTest=false;
     }
     // mpv holds its file open; archiving must stop it first.

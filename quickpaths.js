@@ -66,7 +66,7 @@ function renderQuickMenu(){
   }
   const typed=document.createElement('button');typed.type='button';typed.className='quick-foot';typed.dataset.act='type-path';typed.textContent='輸入資料夾路徑…';menu.append(typed);
 }
-function positionQuickMenu(){const b=$('quickPaths').getBoundingClientRect(),m=$('quickMenu');m.style.top=Math.round(b.bottom+8)+'px';m.style.left=Math.max(8,Math.min(Math.round(b.left),innerWidth-m.offsetWidth-8))+'px'}
+function positionQuickMenu(){const b=$(window.flowOn?.()?'flowPaths':'quickPaths').getBoundingClientRect(),m=$('quickMenu');m.style.top=Math.round(b.bottom+8)+'px';m.style.left=Math.max(8,Math.min(Math.round(b.left),innerWidth-m.offsetWidth-8))+'px'}
 function openQuickMenu(){renderQuickMenu();$('quickMenu').hidden=false;$('quickPaths').setAttribute('aria-expanded','true');positionQuickMenu();$('quickMenu').querySelector('.quick-open')?.focus({preventScroll:true})}
 function closeQuickMenu(){if($('quickMenu').hidden)return false;$('quickMenu').hidden=true;$('quickPaths').setAttribute('aria-expanded','false');return true}
 function handlePathMissing(kind,path){
@@ -87,8 +87,8 @@ $('quickMenu').addEventListener('click',e=>{
   else if(act.dataset.act==='remove')removeQuickPath(kind,path);
   renderQuickMenu();
 });
-document.addEventListener('pointerdown',e=>{if(!$('quickMenu').hidden&&!e.target.closest('#quickMenu,#quickPaths'))closeQuickMenu()});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('quickMenu').hidden){e.preventDefault();e.stopImmediatePropagation();closeQuickMenu();$('quickPaths').focus()}},true);
+document.addEventListener('pointerdown',e=>{if(!$('quickMenu').hidden&&!e.target.closest('#quickMenu,#quickPaths,#flowPaths'))closeQuickMenu()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('quickMenu').hidden){e.preventDefault();e.stopImmediatePropagation();closeQuickMenu();$(window.flowOn?.()?'flowPaths':'quickPaths').focus()}},true);
 addEventListener('resize',()=>{if(!$('quickMenu').hidden)positionQuickMenu()});
 $('pathMissingRemove').onclick=()=>{const d=$('pathMissing');removeQuickPath(d.dataset.kind,d.dataset.path);d.close();announce('已從清單移除。')};
 $('pathMissingKeep').onclick=()=>$('pathMissing').close();

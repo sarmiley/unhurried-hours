@@ -51,10 +51,10 @@ async function performMediaAction(action){
     saveProgress(true);if(typeof stopCompatibleVideo==='function')stopCompatibleVideo();if(typeof stopNovel==='function')stopNovel();stopAuto();if(video){video.pause();video.removeAttribute('src');video.load();video=null}state.current=null;$('stage').replaceChildren();
    }else stopViewer();
   }
-  cancelReaderPreload();abortThumbs();
+  emptyReaderPool();abortThumbs();clearTimeout(videoAheadTimer);releaseVideo(heldVideo);heldVideo=null;dropNextVideo();window.dropCompatibleVideo?.();
   for(const entry of cat.items.filter(removing)){for(const page of [entry,...(entry.pages||[])]){for(const field of ['url','thumbURL','coverThumbURL']){if(page[field]?.startsWith('blob:')){URL.revokeObjectURL(page[field]);activeURLs.delete(page[field]);page[field]=null}}blobLRU.delete(page);thumbLRU.delete(page);if(page.rootHandle)page.file=null}}
   await new Promise(resolve=>setTimeout(resolve,30));
-  const payload={action,kind:item.type,path,rootKey:cat.rootKey||'',group:item.type==='comic'&&folderDisplay(item).title!==item.title?folderDisplay(item).title:null,confirmed:action==='delete-item'};
+  const payload={action,kind:item.type,path,rootKey:cat.rootKey||'',sourcePath:item.sourcePath||null,group:item.type==='comic'&&folderDisplay(item).title!==item.title?folderDisplay(item).title:null,confirmed:action==='delete-item'};
   let result;
   try{result=await nativeMediaAction(payload)}
   catch(error){
@@ -76,11 +76,11 @@ async function performMediaAction(action){
   indexCatalogue(cat);
   // Retain progress so restoring the original path can recover its reading position.
   cat.status=action==='archive-item'?'已封存：'+result.destination:'已移到 Windows 資源回收筒。';
-  if(cat.rootKey)await cachePut('indexes',item.type,{rootKey:cat.rootKey,rootName:cat.rootName,time:Date.now(),items:cat.items.map(cacheItem)});
+  if(cat.rootKey&&!window.mediaBatch)await cachePut('indexes',item.type,{rootKey:cat.rootKey,rootName:cat.rootName,time:Date.now(),items:cat.items.map(cacheItem)});
   if(state.kind===item.type){syncCatalogue();state.offset=Math.max(0,Math.min(state.offset,Math.floor(Math.max(0,cat.items.length-1)/80)*80));if($('viewer').hidden)render();else{shelfDirty=true;if($('drawer').classList.contains('open'))renderFolders();else foldersDirty=true}}
   persist();$('mediaActions').close();announce(cat.status);
  }catch(error){if(resumeAfterArchive&&state.kind===item.type){openItem(item.id);resumeAfterArchive=null}$('mediaActionStatus').textContent=error.message;announce(error.message)}
- finally{mediaActionBusy=false;cat.mutating=false;cat.waiters.splice(0).forEach(resolve=>resolve());document.querySelectorAll('#mediaActions button').forEach(button=>button.disabled=false)}
+ finally{mediaActionBusy=false;cat.mutating=false;cat.waiters.splice(0).forEach(resolve=>resolve());document.querySelectorAll('#mediaActions button').forEach(button=>button.disabled=false);pumpMedia()}
  if(resumeAfterArchive)continueAfterArchive(resumeAfterArchive);
 }
 document.addEventListener('contextmenu',event=>{const card=event.target.closest('[data-open]');if(!card)return;const item=findItemById(activeCatalogue(),card.dataset.open);if(item){event.preventDefault();manageMedia(item)}});

@@ -1,6 +1,7 @@
 // Virtual rows let scrolling browse an arbitrarily large catalogue with bounded DOM.
-let shelfItems=[],shelfRange='',shelfScrollFrame=0,shelfGeometry=null,shelfMetricsCache=null;
+let shelfItems=[],shelfRange='',shelfScrollFrame=0,shelfGeometry=null,shelfMetricsCache=null,shelfLastStart=0;
 function measureShelfMetrics(grid,force=false){
+ if(grid.classList.contains('list-mode'))return {columns:1,pitch:56};
  const gridWidth=grid.clientWidth;
  if(!force&&shelfMetricsCache&&shelfMetricsCache.kind===state.kind&&shelfMetricsCache.cover===state.cover&&shelfMetricsCache.gridWidth===gridWidth)return shelfMetricsCache;
  const style=getComputedStyle(grid),tracks=style.gridTemplateColumns.trim().split(/\s+/).filter(track=>track!=='none'),columns=Math.max(1,tracks.length),gap=parseFloat(style.rowGap)||0,columnGap=parseFloat(style.columnGap)||0;
@@ -22,12 +23,17 @@ function renderShelfGrid(list,force=false){
  shelfRange=range;state.offset=start;
  grid.style.paddingTop=(firstRow*pitch)+'px';grid.style.paddingBottom=(Math.max(0,totalRows-firstRow-shownRows)*pitch)+'px';
  syncShelfCards(grid,'',list.slice(start,end));
+ if(!force)syncVisibleSelection(grid);
  if(mediaRefs.size>400){
   const live=new Set();
   document.querySelectorAll('img[data-media],img[data-cover],img[data-video],img[data-novel]').forEach(img=>{const key=img.dataset.media||img.dataset.cover||img.dataset.video||img.dataset.novel;if(key)live.add(key)});
   for(const key of mediaRefs.keys())if(!live.has(key))mediaRefs.delete(key);
  }
+ window.flowCards?.(grid);
  if(!force){pressables(grid);syncFavoriteButtons();hydrateMedia(grid)}
+ // Covers for the next screens in the scrolling direction, then one screen back.
+ const screen=Math.max(1,Math.ceil(innerHeight/Math.max(1,pitch)))*columns,back=start<shelfLastStart;shelfLastStart=start;
+ warmShelf([...list.slice(start,end),...(back?list.slice(Math.max(0,start-3*screen),start).reverse():list.slice(end,end+3*screen)),...(back?list.slice(end,end+screen):list.slice(Math.max(0,start-screen),start).reverse())]);
 }
 function scheduleShelfScroll(){if(shelfScrollFrame)return;shelfScrollFrame=requestAnimationFrame(()=>{shelfScrollFrame=0;if($('viewer').hidden)renderShelfGrid(shelfItems)})}
 window.addEventListener('scroll',scheduleShelfScroll,{passive:true});
