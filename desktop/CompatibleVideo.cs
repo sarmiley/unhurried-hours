@@ -92,6 +92,8 @@ internal sealed class CompatibleVideo : IDisposable {
         startPaused=testing;
         var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--idle=yes","--keep-open=yes","--save-position-on-quit=no","--drag-and-drop=no",
             "--osc=no","--input-default-bindings=no","--input-builtin-bindings=no","--window-dragging=no",
+            // Windows never lets go of a decoder that registered itself for the media keys, even after it ends.
+            "--media-controls=no",
             "--input-ipc-server=\\\\.\\pipe\\"+name,"--input-conf="+input,
             "--hwdec=auto-safe","--cache=yes","--demuxer-max-back-bytes=96MiB",
             "--sub-auto=exact","--osd-level=0","--pause=yes","--tscale=oversample",
@@ -223,7 +225,7 @@ internal sealed class CompatibleVideo : IDisposable {
     }
     static byte[] Thumbnail(string engine,string file,System.Threading.CancellationToken cancel,double at,bool linear,out double seconds){
         seconds=0;
-        var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--msg-level=all=no,term-msg=info","--term-playing-msg=length=${=duration}","--no-audio","--sid=no","--hwdec=no","--vd-lavc-threads=2","--cache=no",linear?"--start=0":at<0?"--start=5%":"--start="+Number(at),"--hr-seek=no","--frames=1",
+        var args=new List<string>{"--no-config","--load-scripts=no","--ytdl=no","--msg-level=all=no,term-msg=info","--term-playing-msg=length=${=duration}","--media-controls=no","--no-audio","--sid=no","--hwdec=no","--vd-lavc-threads=2","--cache=no",linear?"--start=0":at<0?"--start=5%":"--start="+Number(at),"--hr-seek=no","--frames=1",
             at<0?"--vf=scale=480:-2":"--vf=scale=360:-2","--of=image2pipe","--ovc=mjpeg","--ovcopts=strict=unofficial","--o=-"};
         if(linear){args.Add("--demuxer-lavf-o=correct_ts_overflow=0");args.Add("--demuxer-lavf-linearize-timestamps=yes");}
         // A sleeping or failing disk must not hold this slot: look briefly, then open the thorough way.
