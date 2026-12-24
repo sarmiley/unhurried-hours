@@ -137,21 +137,15 @@ internal sealed class PlayerWindow : Form {
     // uncovers a panel that already shows its first frame, so no black gap is visible.
     readonly PicturePanel idleSurface=new PicturePanel{Visible=false,TabStop=false,BackColor=Color.Black};
     PicturePanel videoSurface;
-    CompatibleVideo standbyVideo,outgoingVideo;
-    bool pictureReady,flushing,flushed;
+    CompatibleVideo standbyVideo,outgoingVideo,spareVideo;
+    bool pictureReady,flushing,flushed,coreWanted;int prepareRound;
     const int ThumbSlots=4;
     readonly System.Threading.SemaphoreSlim thumbSlots=new System.Threading.SemaphoreSlim(ThumbSlots,ThumbSlots);
-    // A spinning disk reads one file after another faster than two at once; decoding still overlaps.
-    readonly System.Threading.SemaphoreSlim readTurn=new System.Threading.SemaphoreSlim(1,1);
-    readonly Dictionary<string,bool> spinning=new Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase);
-    async Task<T> ReadInTurn<T>(string source,System.Threading.CancellationToken cancel,Func<T> read){
-        string drive=Path.GetPathRoot(source);bool spins;
-        if(!spinning.TryGetValue(drive,out spins))spinning[drive]=spins=SeekPenalty(source);
-        if(!spins)return await Task.Run(read);
-        await readTurn.WaitAsync(cancel);
-        try{return await Task.Run(read);}finally{readTurn.Release();}
-    }
-    string mutatingSource;
+    readonly DiskQueue disk;
+    // Where videos lie on the disk, by their path in the library.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string,long> places=new System.Collections.Concurrent.ConcurrentDictionary<string,long>();
+    volatile string mutatingSource;
+    void Guard(string source){string moving=mutatingSource;if(moving!=null&&MediaFileActions.Within(source,moving))throw new OperationCanceledException();}
     System.Threading.CancellationTokenSource thumbCancel=new System.Threading.CancellationTokenSource();
     string surfaceSession;Rectangle surfaceBounds,surfaceBar,surfaceDock,surfacePeek;bool surfaceVisible,surfaceOverlay,embedTest,inputWritten;
     Task videoStopping=Task.FromResult(0);
@@ -231,7 +225,7 @@ internal sealed class PlayerWindow : Form {
         base.WndProc(ref m);
     }
     public PlayerWindow() {
-        testing=Program.TestRoot!=null;
+        testing=Program.TestRoot!=null;disk=new DiskQueue(thumbSlots);
         try {string file=Path.Combine(Program.DataRoot,"library-roots.json");if(File.Exists(file))roots=Program.Json.Deserialize<Dictionary<string,string>>(File.ReadAllText(file,Encoding.UTF8));}catch{}
         Text="慢讀隨映"; BackColor=Color.FromArgb(17,17,19);
         ClientSize=new Size(1500,920);MinimumSize=new Size(760,560);StartPosition=FormStartPosition.CenterScreen;
@@ -264,7 +258,7 @@ internal sealed class PlayerWindow : Form {
                 flushed=true;Close();return;
             }
             closing=true;closingCopy.Cancel();
-            thumbCancel.Cancel();peekCancel.Cancel();foreach(var deck in new[]{compatibleVideo,standbyVideo,outgoingVideo})if(deck!=null)deck.Dispose();videoSurface.Visible=false;
+            thumbCancel.Cancel();peekCancel.Cancel();foreach(var deck in new[]{compatibleVideo,standbyVideo,outgoingVideo,spareVideo})if(deck!=null)deck.Dispose();videoSurface.Visible=false;
             foreach(var scan in directoryScans.Values)scan.Dispose();
             // Let a cancelled cross-volume copy remove its staging folder. Never block this
             // thread for it: the copy may be waiting here for its Recycle Bin step.
@@ -300,7 +294,9 @@ internal sealed class PlayerWindow : Form {
             core.NavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
                 if(!e.Uri.StartsWith(Origin,StringComparison.OrdinalIgnoreCase)){e.Cancel=true;return;}
                 // A page that loads again knows nothing about the old player or window state.
+                coreWanted=false;StopWarming();
                 if(compatibleVideo!=null||standbyVideo!=null||outgoingVideo!=null)StopCompatibleVideo();
+                var idle=spareVideo;spareVideo=null;Retire(idle);
                 SetFullscreen(false);
             };
             core.NewWindowRequested+=delegate(object sender,CoreWebView2NewWindowRequestedEventArgs e) {
@@ -419,6 +415,10 @@ internal sealed class PlayerWindow : Form {
             if((string)action=="video-cover"){await SendVideoCover(message);return;}
             if((string)action=="video-covers"){await SendVideoCovers(message);return;}
             if((string)action=="video-lengths"){await SendVideoLengths(message);return;}
+            if((string)action=="video-places"){await SendVideoPlaces(message);return;}
+            if((string)action=="video-focus"){FocusCovers(message);return;}
+            if((string)action=="warm-videos"){WarmVideos(message);return;}
+            if((string)action=="ready-compatible-video"){coreWanted=message.ContainsKey("wanted")&&Equals(message["wanted"],true);if(coreWanted)KeepSpare();else{var idle=spareVideo;spareVideo=null;Retire(idle);}return;}
             if((string)action=="video-peek"){await SendVideoPeek(message);return;}
             if((string)action=="cancel-video-peek"){peekCancel.Cancel();return;}
             if((string)action=="forget-files"){selectedFiles.Remove(kind);return;}
@@ -487,12 +487,15 @@ internal sealed class PlayerWindow : Form {
         });
     }
     static double Bounded(Dictionary<string,object> message,string key,double fallback,double min,double max){object value;double n;if(!message.TryGetValue(key,out value)||!Double.TryParse(Convert.ToString(value,System.Globalization.CultureInfo.InvariantCulture),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out n)||Double.IsNaN(n)||Double.IsInfinity(n))return fallback;return Math.Max(min,Math.Min(max,n));}
-    void StopCompatibleVideo(){
+    // moving: a file is about to be moved, so whatever may have it open goes away for good.
+    void StopCompatibleVideo(bool moving=false){
         var decks=new[]{compatibleVideo,standbyVideo,outgoingVideo};
         compatibleVideo=standbyVideo=outgoingVideo=null;compatibleSession=null;pictureReady=false;
         HideSurface();
-        foreach(var deck in decks)Retire(deck);
-        videoSurface=idleSurface;
+        foreach(var deck in decks)if(moving)Retire(deck);else Rest(deck);
+        if(moving&&spareVideo!=null&&spareVideo.Holding){var spare=spareVideo;spareVideo=null;Retire(spare);}
+        videoSurface=idleSurface;prepareRound++;disk.Continue();
+        KeepSpareSoon(120);
     }
     void Retire(CompatibleVideo deck){
         if(deck==null)return;
@@ -511,10 +514,43 @@ internal sealed class PlayerWindow : Form {
         Controls.Add(panel);panel.SendToBack();
         return new CompatibleVideo{Surface=panel};
     }
+    // Starting a decoder is the slow part of opening a video, so one is always kept waiting without a
+    // file while videos can be picked. One that is done with its video serves just as well: going from
+    // video to video, two of them take turns.
+    void Rest(CompatibleVideo deck){
+        if(deck==null)return;
+        if(closing||!coreWanted||spareVideo!=null||!deck.Reusable||deck.Embedded!=embedTest){Retire(deck);return;}
+        deck.Unload();spareVideo=deck;
+        var panel=deck.Surface;panel.SendToBack();panel.Region=null;panel.Visible=true;
+    }
+    void KeepSpare(){
+        if(closing||IsDisposed||!coreWanted||spareVideo!=null||standbyVideo!=null)return;
+        spareVideo=BootDeck(new Rectangle(0,0,ClientSize.Width,ClientSize.Height),true);
+    }
+    async void KeepSpareSoon(int milliseconds){await Task.Delay(milliseconds);KeepSpare();}
+    CompatibleVideo BootDeck(Rectangle bounds,bool waiting=false){
+        var deck=NewDeck(bounds);deck.Embedded=embedTest;
+        // Whoever uses it gets to see why it did not start.
+        deck.Boot(EnginePath,ControlsFile(),testing,deck.Surface.Handle.ToInt64(),embedTest,waiting).ContinueWith(t=>{var seen=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+        return deck;
+    }
+    CompatibleVideo TakeDeck(Rectangle bounds){
+        var deck=spareVideo;spareVideo=null;
+        if(deck!=null&&!deck.Exited&&!deck.Booted.IsFaulted&&deck.Embedded==embedTest){deck.Surface.Bounds=bounds;return deck;}
+        Retire(deck);return BootDeck(bounds);
+    }
+    // A picture that has just been drawn takes another moment to get to the screen. Uncovered at once,
+    // the window would still be black for that long.
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    async Task OnScreen(CompatibleVideo player){
+        if(testing&&!embedTest||(DateTime.UtcNow-player.FirstFrameAt).TotalMilliseconds>80)return;
+        await Task.WhenAny(Task.Run(()=>{var since=Stopwatch.StartNew();for(int i=0;i<2||since.ElapsedMilliseconds<25;i++)DwmFlush();}),Task.Delay(120));
+    }
     void ShowPicture(CompatibleVideo player){
         if(player!=compatibleVideo||pictureReady)return;
         pictureReady=true;videoSurface=(PicturePanel)player.Surface;ApplySurface();
-        var old=outgoingVideo;outgoingVideo=null;Retire(old);
+        var old=outgoingVideo;outgoingVideo=null;Rest(old);
+        disk.Continue();KeepSpareSoon(60);
     }
     string ResolveVideo(Dictionary<string,object> message){return VideoSource(message)();}
     // What the window knows is looked up now; the disk is only touched when the result is called.
@@ -547,74 +583,105 @@ internal sealed class PlayerWindow : Form {
     }
     // One compressed key frame and the length, read straight from the file; the page decodes it.
     async Task SendVideoCover(Dictionary<string,object> message){
-        string request=Convert.ToString(message["requestId"]);var cancel=thumbCancel.Token;bool skipped=false,missing=false;Mp4Cover cover=null;
-        coversAwaited++;
-        try{
-            string source=await Task.Run(VideoSource(message));
-            await thumbSlots.WaitAsync(cancel);
-            try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();cover=await ReadInTurn(source,cancel,()=>Mp4Cover.Read(source,cancel));}
-            finally{thumbSlots.Release();}
-        }catch(OperationCanceledException){skipped=true;}catch(IOException){missing=true;}catch(Exception){}finally{coversAwaited--;}
-        PostCover(request,cover,missing,skipped||cancel.IsCancellationRequested);
+        string request=Convert.ToString(message["requestId"]);Func<string> locate=null;
+        try{locate=VideoSource(message);}catch(IOException){}
+        await SendCover(request,null,locate,DiskQueue.Shown,thumbCancel.Token);
     }
-    void PostCover(string request,Mp4Cover cover,bool missing,bool skipped){
-        if(cover==null||cover.Key==null||skipped)Post(new{action="video-cover-result",requestId=request,missing=missing,cancelled=skipped});
-        else Post(new{action="video-cover-result",requestId=request,missing=false,cancelled=false,seconds=cover.Seconds,codec=cover.Codec,width=cover.Width,height=cover.Height,config=Convert.ToBase64String(cover.Config),data=Convert.ToBase64String(cover.Key)});
-    }
-    // Covers nobody is waiting for yet. All indexes first, then all frames, each round in the order the
-    // files lie on the disk and several at a time: less than half the time per file on a spinning disk.
-    int coversAwaited;
-    sealed class CoverJob{internal string Request,Source;internal Func<string> Locate;internal Mp4Cover Cover;internal bool Missing,Done;internal long Place;}
     async Task SendVideoCovers(Dictionary<string,object> message){
-        var cancel=thumbCancel.Token;var list=message["items"] as System.Collections.ArrayList;var jobs=new List<CoverJob>();
+        var cancel=thumbCancel.Token;var list=message["items"] as System.Collections.ArrayList;var all=new List<Task>();
         if(list==null)return;
-        bool soon=message.ContainsKey("soon")&&Equals(message["soon"],true);if(soon)coversAwaited++;
-        foreach(object entry in list){
-            var one=entry as Dictionary<string,object>;if(one==null||jobs.Count>=64)continue;
-            var job=new CoverJob{Request=Convert.ToString(one["requestId"])};jobs.Add(job);
-            try{job.Locate=VideoSource(new Dictionary<string,object>{{"path",one["path"]},{"rootKey",message["rootKey"]}});}
-            catch(IOException){job.Missing=true;}
+        string group=message.ContainsKey("group")?Convert.ToString(message["group"]):"";
+        int rank=group=="soon"?DiskQueue.Shown:group=="near"?DiskQueue.Near:DiskQueue.Later;
+        foreach(object item in list){
+            var one=item as Dictionary<string,object>;if(one==null)continue;
+            string path=Convert.ToString(one["path"]);Func<string> locate=null;
+            try{locate=VideoSource(new Dictionary<string,object>{{"path",path},{"rootKey",message["rootKey"]}});}catch(IOException){}
+            all.Add(SendCover(Convert.ToString(one["requestId"]),path,locate,rank,cancel));
         }
-        bool held=false;
+        await Task.WhenAll(all);
+    }
+    // First the index, then the frame it points to: two short reads, each in line by where it lies.
+    async Task SendCover(string request,string path,Func<string> locate,int rank,System.Threading.CancellationToken cancel){
+        Mp4Cover cover=null;bool skipped=false,missing=locate==null;
+        if(!missing)try{
+            string source=null;long place;
+            if(path==null||!places.TryGetValue(path,out place)){
+                place=0;await disk.Add(rank,DiskQueue.Here,path,cancel,()=>{source=locate();place=DiskQueue.PlaceOf(source,0);if(path!=null)places[path]=place;}).ConfigureAwait(false);
+            }
+            await disk.Add(path==null?rank:CoverRank(path,rank),place,path,cancel,()=>{
+                source=source??locate();Guard(source);
+                cover=Mp4Cover.Find(source,cancel);if(cover!=null)place=DiskQueue.PlaceOf(source,cover.Offset);
+            }).ConfigureAwait(false);
+            if(cover!=null)await disk.Add(path==null?rank:CoverRank(path,rank),place,path,cancel,()=>{Guard(source);if(!cover.Fetch(source,cancel))cover=null;}).ConfigureAwait(false);
+        }catch(OperationCanceledException){skipped=true;}catch(IOException){missing=true;}catch(UnauthorizedAccessException){missing=true;}catch(Exception){cover=null;}
+        skipped|=cancel.IsCancellationRequested;
+        // Packing the picture up takes a while; the next read does not wait for it.
+        await Task.Run(()=>{
+            string text=new JavaScriptSerializer{MaxJsonLength=64*1024*1024}.Serialize(cover==null||cover.Key==null||skipped||missing
+                ?(object)new{action="video-cover-result",requestId=request,missing=missing,cancelled=skipped}
+                :new{action="video-cover-result",requestId=request,missing=false,cancelled=false,seconds=cover.Seconds,codec=cover.Codec,width=cover.Width,height=cover.Height,config=Convert.ToBase64String(cover.Config),data=Convert.ToBase64String(cover.Key)});
+            if(closing||IsDisposed)return;
+            try{BeginInvoke((Action)delegate{if(!closing&&!browserGone&&web.CoreWebView2!=null)web.CoreWebView2.PostWebMessageAsJson(text);});}catch(InvalidOperationException){}
+        }).ConfigureAwait(false);
+    }
+    // What is wanted most has changed, also for covers whose first step is under way.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string,int> coverRanks=new System.Collections.Concurrent.ConcurrentDictionary<string,int>();
+    void FocusCovers(Dictionary<string,object> message){
+        var list=message["items"] as System.Collections.ArrayList;if(list==null)return;
+        coverRanks.Clear();foreach(object item in list){var one=item as Dictionary<string,object>;if(one!=null)coverRanks[Convert.ToString(one["path"])]=(int)Bounded(one,"rank",DiskQueue.Later,DiskQueue.Shown,DiskQueue.Later);}
+        disk.Rerank(CoverRank);
+    }
+    int CoverRank(string tag,int rank){int now;return coverRanks.TryGetValue(tag,out now)?now:rank;}
+    // Where many videos lie on the disk, so that the page can ask for their covers in that order.
+    async Task SendVideoPlaces(Dictionary<string,object> message){
+        string request=Convert.ToString(message["requestId"]);var cancel=thumbCancel.Token;var list=message["paths"] as System.Collections.ArrayList;
+        var found=new List<long>();
         try{
-            // One slot for the whole batch: archiving waits for it, and it stops at the next file.
-            await thumbSlots.WaitAsync(cancel);held=true;
-            foreach(var job in jobs){
-                cancel.ThrowIfCancellationRequested();if(mutatingSource!=null)throw new OperationCanceledException();
-                if(job.Locate==null)continue;var one=job;
-                try{await Task.Run(()=>{one.Source=one.Locate();one.Place=DiskPlace(one.Source,0);});}
-                catch(IOException){job.Missing=true;}catch(UnauthorizedAccessException){job.Missing=true;}
+            for(int from=0;list!=null&&disk.Spins&&from<list.Count;from+=25){
+                var some=new List<KeyValuePair<string,Func<string>>>();
+                for(int i=from;i<list.Count&&i<from+25;i++){string path=Convert.ToString(list[i]);some.Add(new KeyValuePair<string,Func<string>>(path,VideoSource(new Dictionary<string,object>{{"path",path},{"rootKey",message["rootKey"]}})));}
+                await disk.Add(DiskQueue.Later,DiskQueue.Here,null,cancel,()=>{foreach(var one in some){
+                    long place=0;try{place=DiskQueue.PlaceOf(one.Value(),0);}catch(IOException){}catch(UnauthorizedAccessException){}
+                    places[one.Key]=place;found.Add(place);
+                }});
             }
-            await EachByPlace(jobs,cancel,soon,job=>{job.Cover=Mp4Cover.Find(job.Source,cancel);if(job.Cover!=null)job.Place=DiskPlace(job.Source,job.Cover.Offset);});
-            await EachByPlace(jobs,cancel,soon,job=>{if(job.Cover!=null&&!job.Cover.Fetch(job.Source,cancel))job.Cover=null;},true);
-        }catch(OperationCanceledException){}catch(Exception){}finally{if(held)thumbSlots.Release();if(soon)coversAwaited--;}
-        foreach(var job in jobs)if(!job.Done)PostCover(job.Request,null,job.Missing,!job.Missing);
+        }catch(Exception){found.Clear();}
+        Post(new{action="video-places-result",requestId=request,places=found.ToArray()});
     }
-    async Task EachByPlace(List<CoverJob> jobs,System.Threading.CancellationToken cancel,bool soon,Action<CoverJob> read,bool last=false){
-        var queue=new Queue<CoverJob>(jobs.FindAll(job=>job.Source!=null&&!job.Missing).OrderBy(job=>job.Place));
-        Func<Task> lane=async()=>{
-            while(queue.Count>0){
-                cancel.ThrowIfCancellationRequested();
-                // A cover that somebody is looking at goes first.
-                if(!soon&&coversAwaited>0){await Task.Delay(15,cancel);continue;}
-                var job=queue.Dequeue();
-                if(mutatingSource!=null&&MediaFileActions.Within(job.Source,mutatingSource))throw new OperationCanceledException();
-                try{await Task.Run(()=>read(job));}catch(IOException){job.Missing=true;job.Cover=null;}catch(UnauthorizedAccessException){job.Missing=true;job.Cover=null;}
-                if(last&&!cancel.IsCancellationRequested){job.Done=true;PostCover(job.Request,job.Cover,job.Missing,false);job.Cover=null;}
-            }
-        };
-        var lanes=new Task[8];for(int i=0;i<lanes.Length;i++)lanes[i]=lane();await Task.WhenAll(lanes);
+    // The opening of every video on screen is read ahead of time, so that picking one that has not been
+    // watched for a while does not wait for the disk either. A new list replaces the last one.
+    sealed class Warming{internal System.Threading.CancellationTokenSource Stop;internal int Rank;}
+    readonly Dictionary<string,Warming> warming=new Dictionary<string,Warming>();
+    readonly Dictionary<string,DateTime> warmed=new Dictionary<string,DateTime>();
+    void WarmVideos(Dictionary<string,object> message){
+        var list=message["items"] as System.Collections.ArrayList;if(list==null||!disk.Spins||mutatingSource!=null)return;
+        var wanted=new Dictionary<string,Dictionary<string,object>>();
+        foreach(object item in list){var one=item as Dictionary<string,object>;if(one!=null)wanted["?"+Convert.ToString(one["path"])+"|"+(long)Bounded(one,"start",0,0,86400000)]=one;}
+        foreach(string old in warming.Keys.Where(one=>!wanted.ContainsKey(one)).ToArray()){var one=warming[old];warming.Remove(old);one.Stop.Cancel();}
+        if(warmed.Count>4000)warmed.Clear();
+        foreach(var pair in wanted){
+            int rank=(int)Bounded(pair.Value,"rank",DiskQueue.Later,DiskQueue.Shown,DiskQueue.Later);
+            Warming under;if(warming.TryGetValue(pair.Key,out under)){under.Rank=rank;continue;}
+            DateTime at;if(warmed.TryGetValue(pair.Key,out at)&&(DateTime.UtcNow-at).TotalMinutes<4)continue;
+            string path=Convert.ToString(pair.Value["path"]);Func<string> locate;
+            try{locate=VideoSource(new Dictionary<string,object>{{"path",path},{"rootKey",message["rootKey"]}});}catch(IOException){continue;}
+            warming[pair.Key]=under=new Warming{Rank=rank,Stop=System.Threading.CancellationTokenSource.CreateLinkedTokenSource(thumbCancel.Token)};
+            WarmVideo(pair.Key,path,locate,Bounded(pair.Value,"start",0,0,86400000),Bounded(pair.Value,"share",0,0,1),under);
+        }
+        disk.Rerank((tag,rank)=>{Warming one;return warming.TryGetValue(tag,out one)?one.Rank:rank;});
     }
-    // The cluster a position in a file is stored at; only its order matters, so 0 is fine when unknown.
-    static long DiskPlace(string file,long offset){
-        try{using(var handle=CreateFile(file,0x80,7,IntPtr.Zero,3,0,IntPtr.Zero)){
-            if(handle.IsInvalid)return 0;
-            long from=offset/4096;var found=new byte[32];int size;
-            DeviceIoControl(handle,0x90073,ref from,8,found,found.Length,out size,IntPtr.Zero);
-            return size<32?0:BitConverter.ToInt64(found,24)+Math.Max(0,from-BitConverter.ToInt64(found,8));
-        }}catch(Exception){return 0;}
+    async void WarmVideo(string key,string path,Func<string> locate,double start,double share,Warming under){
+        var cancel=under.Stop.Token;bool done=false;
+        try{
+            string source=null;long place;
+            if(!places.TryGetValue(path,out place)){place=0;await disk.Add(under.Rank,DiskQueue.Here,key,cancel,()=>{source=locate();place=DiskQueue.PlaceOf(source,0);places[path]=place;});}
+            await disk.Add(under.Rank,place,key,cancel,()=>{source=source??locate();Guard(source);Mp4Cover.Warm(source,start,share,()=>disk.Breathe(cancel),cancel);});
+            done=true;
+        }catch(Exception){}
+        Warming current;if(warming.TryGetValue(key,out current)&&current==under){warming.Remove(key);if(done)warmed[key]=DateTime.UtcNow;}
+        under.Stop.Dispose();
     }
-    [DllImport("kernel32.dll",SetLastError=true)] static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device,uint code,ref long input,int inputSize,byte[] output,int outputSize,out int returned,IntPtr overlapped);
+    void StopWarming(){var all=warming.Values.ToArray();warming.Clear();foreach(var one in all)one.Stop.Cancel();}
     // Lengths for a batch of videos, one after another: a few milliseconds each. -1 means the file is not there.
     async Task SendVideoLengths(Dictionary<string,object> message){
         string request=Convert.ToString(message["requestId"]);var cancel=thumbCancel.Token;var list=message["paths"] as System.Collections.ArrayList;
@@ -622,10 +689,8 @@ internal sealed class PlayerWindow : Form {
         for(int i=0;list!=null&&i<list.Count&&i<200&&!stopped;i++){
             double seconds=0;
             try{
-                string source=await Task.Run(VideoSource(new Dictionary<string,object>{{"path",list[i]},{"rootKey",message["rootKey"]}}));
-                await thumbSlots.WaitAsync(cancel);
-                try{if(mutatingSource!=null&&MediaFileActions.Within(source,mutatingSource))throw new OperationCanceledException();seconds=await ReadInTurn(source,cancel,()=>Mp4Cover.Length(source,cancel));}
-                finally{thumbSlots.Release();}
+                var locate=VideoSource(new Dictionary<string,object>{{"path",list[i]},{"rootKey",message["rootKey"]}});
+                await disk.Add(DiskQueue.Near,DiskQueue.Here,null,cancel,()=>{string source=locate();Guard(source);seconds=Mp4Cover.Length(source,cancel);});
             }catch(OperationCanceledException){stopped=true;break;}catch(IOException){seconds=-1;}catch(Exception){}
             found.Add(seconds);
             if(since.ElapsedMilliseconds>120){Post(new{action="video-lengths-result",requestId=request,from=from,seconds=found.ToArray(),done=false});from+=found.Count;found.Clear();since.Restart();}
@@ -637,21 +702,23 @@ internal sealed class PlayerWindow : Form {
         if(!inputWritten){if(!File.Exists(controls)||File.ReadAllText(controls)!=CompatibleInput)File.WriteAllText(controls,CompatibleInput,new UTF8Encoding(false));inputWritten=true;}
         return controls;
     }
-    // Opens the neighbouring video paused underneath the current one, with a small buffer.
+    // Opens the neighbouring video paused underneath the current one, with a small buffer. The same
+    // decoder is told about the next one when nobody ended up watching this one.
     async Task PrepareCompatibleVideo(Dictionary<string,object> message){
         if(closing||compatibleVideo!=null&&!pictureReady)return;
-        CompatibleVideo player=null;
+        CompatibleVideo player=null;int mine=++prepareRound;
         try{
             string source=ResolveVideo(message);double start=Bounded(message,"start",0,0,86400000);
             bool smooth=message.ContainsKey("smooth")&&Equals(message["smooth"],true);
-            if(standbyVideo!=null&&standbyVideo.Source==source&&standbyVideo.Smooth==smooth)return;
-            var old=standbyVideo;standbyVideo=null;Retire(old);
+            if(standbyVideo!=null&&!standbyVideo.Exited&&standbyVideo.Source==source&&standbyVideo.Smooth==smooth)return;
             // Resuming a transport stream takes a second seek; let it load normally.
             if(compatibleVideo!=null&&source==compatibleVideo.Source||CompatibleVideo.IsTransportStream(source)&&start>.5)return;
-            standbyVideo=player=NewDeck(compatibleVideo!=null?videoSurface.Bounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));
-            var failed=player;player.Notify=ev=>{if(ev!="closed"||closing||IsDisposed)return;try{BeginInvoke((Action)delegate{if(standbyVideo==failed){standbyVideo=null;Retire(failed);}});}catch(InvalidOperationException){}};
-            await (player.Ready=player.Start(EnginePath,source,ControlsFile(),start,Bounded(message,"volume",100,0,100),Bounded(message,"speed",1,.25,4),testing,player.Surface.Handle.ToInt64(),embedTest,smooth,true));
-        }catch(Exception){if(player!=null&&standbyVideo==player){standbyVideo=null;Retire(player);}}
+            if(standbyVideo!=null&&standbyVideo.Exited){var old=standbyVideo;standbyVideo=null;Retire(old);}
+            if(standbyVideo==null)standbyVideo=TakeDeck(compatibleVideo!=null?videoSurface.Bounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));
+            player=standbyVideo;disk.Pause(600);
+            var failed=player;player.Notify=ev=>{if(ev=="shown")disk.Continue();if(ev!="closed"||closing||IsDisposed)return;try{BeginInvoke((Action)delegate{if(standbyVideo==failed){standbyVideo=null;Retire(failed);KeepSpareSoon(120);}});}catch(InvalidOperationException){}};
+            await player.Load(source,start,Bounded(message,"volume",100,0,100),Bounded(message,"speed",1,.25,4),smooth,true);
+        }catch(Exception){if(mine==prepareRound&&player!=null&&standbyVideo==player){standbyVideo=null;Retire(player);KeepSpareSoon(120);}}
     }
     void HideSurface(){
         if(!videoSurface.Visible)return;
@@ -708,15 +775,17 @@ internal sealed class PlayerWindow : Form {
         var player=compatibleVideo;
         if(player==null||!message.ContainsKey("session")||Convert.ToString(message["session"])!=compatibleSession||!message.ContainsKey("command"))return;
         string command=Convert.ToString(message["command"]);
-        if(command=="toggle-pause"){if(!CompatibleVideo.Curtain)player.Send("cycle","pause");return;}
-        if(command=="pause"){player.Send("set_property","pause",true);return;}
+        if(command=="toggle-pause"){player.WhenLoaded(()=>{if(!CompatibleVideo.Curtain)player.TogglePause();});return;}
+        if(command=="pause"){player.WhenLoaded(player.Pause);return;}
         double value=Bounded(message,"value",Double.MinValue,-86400000,86400000);
         if(value==Double.MinValue)return;
-        if(command.StartsWith("seek"))player.ForgetResume();
-        if(command=="seek-relative")player.Send("seek",Math.Max(-600,Math.Min(600,value)),"relative+exact");
-        else if(command=="seek-absolute")player.Send("seek",Math.Max(0,player.Duration>0?Math.Min(player.Duration,value):value),"absolute+exact");
-        else if(command=="volume")player.Send("set_property","volume",Math.Max(0,Math.Min(100,value)));
-        else if(command=="speed")player.Send("set_property","speed",Math.Max(.25,Math.Min(4,value)));
+        player.WhenLoaded(()=>{
+            if(command=="seek-absolute")player.ForgetResume();
+            if(command=="seek-relative")player.Step(Math.Max(-600,Math.Min(600,value)));
+            else if(command=="seek-absolute")player.Send("seek",Math.Max(0,player.Duration>0?Math.Min(player.Duration,value):value),"absolute+exact");
+            else if(command=="volume")player.Send("set_property","volume",Math.Max(0,Math.Min(100,value)));
+            else if(command=="speed")player.Send("set_property","speed",Math.Max(.25,Math.Min(4,value)));
+        });
     }
     // Every key and click on the picture goes back to the page, which owns the behaviour.
     const string CompatibleInput="s script-message slowread-key KeyS\nS script-message slowread-key KeyS\nRIGHT repeatable script-message slowread-key ArrowRight\nLEFT repeatable script-message slowread-key ArrowLeft\nUP script-message slowread-key ArrowUp\nDOWN script-message slowread-key ArrowDown\nSPACE script-message slowread-key Space\nENTER script-message slowread-key Enter\nKP_ENTER script-message slowread-key NumpadEnter\nESC script-message slowread-key Escape\nF11 script-message slowread-key F11\n1 script-message slowread-key Digit1\n2 script-message slowread-key Digit2\n3 script-message slowread-key Digit3\n4 script-message slowread-key Digit4\n5 script-message slowread-key Digit5\n6 script-message slowread-key Digit6\n7 script-message slowread-key Digit7\n8 script-message slowread-key Digit8\n9 script-message slowread-key Digit9\nKP1 script-message slowread-key Numpad1\nKP2 script-message slowread-key Numpad2\nKP3 script-message slowread-key Numpad3\nKP4 script-message slowread-key Numpad4\nKP5 script-message slowread-key Numpad5\nKP6 script-message slowread-key Numpad6\nKP7 script-message slowread-key Numpad7\nKP8 script-message slowread-key Numpad8\nKP9 script-message slowread-key Numpad9\nf script-message slowread-key KeyF\nF script-message slowread-key KeyF\ng script-message slowread-key KeyG\nG script-message slowread-key KeyG\nx script-message slowread-key KeyX\nX script-message slowread-key KeyX\nz script-message slowread-key KeyZ\nZ script-message slowread-key KeyZ\np script-message slowread-key KeyP\nP script-message slowread-key KeyP\nDEL script-message slowread-key Delete\nF9 script-message slowread-key F9\nMBTN_BACK script-message slowread-key BrowserBack\nMBTN_LEFT script-message slowread-mouse click\nMBTN_LEFT_DBL script-message slowread-mouse dblclick\nMOUSE_MOVE script-message slowread-mouse move\nWHEEL_UP ignore\nWHEEL_DOWN ignore\n";
@@ -724,42 +793,55 @@ internal sealed class PlayerWindow : Form {
         string session=Convert.ToString(message["session"]);bool adopted=false;
         try{
             string source=ResolveVideo(message);
+            // What was read ahead for the shelf no longer matters, and this video needs the disk.
+            StopWarming();
             double start=Bounded(message,"start",0,0,86400000),volume=Bounded(message,"volume",100,0,100),speed=Bounded(message,"speed",1,.25,4);
             bool smooth=message.ContainsKey("smooth")&&Equals(message["smooth"],true);
             // Keep whatever is on screen, paused, until the new video has a picture.
             if(compatibleVideo!=null){
                 if(pictureReady){Retire(outgoingVideo);outgoingVideo=compatibleVideo;outgoingVideo.Notify=null;outgoingVideo.Input=null;outgoingVideo.Send("set_property","pause",true);}
-                else Retire(compatibleVideo);
+                // Nobody has seen this one yet: the same decoder can take the next file.
+                else if(standbyVideo==null&&!compatibleVideo.Exited)standbyVideo=compatibleVideo;
+                else Rest(compatibleVideo);
             }
-            var player=standbyVideo;standbyVideo=null;
-            bool prepared=player!=null&&player.Source==source&&player.Smooth==smooth&&!player.Exited;
-            if(!prepared){Retire(player);player=NewDeck(surfaceBounds.Width>0?surfaceBounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));}
+            var player=standbyVideo;standbyVideo=null;prepareRound++;
+            if(player!=null&&player.Exited){Retire(player);player=null;}
+            bool prepared=player!=null&&player.Source==source&&player.Smooth==smooth;
+            if(player==null)player=TakeDeck(surfaceBounds.Width>0?surfaceBounds:new Rectangle(0,0,ClientSize.Width,ClientSize.Height));
+            if(!prepared||!player.FirstFrame)disk.Pause(700);
             compatibleVideo=player;compatibleSession=session;pictureReady=false;adopted=true;
             if(outgoingVideo==null)videoSurface=(PicturePanel)player.Surface;
-            player.Notify=ev=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{
-                if(compatibleVideo!=player||closing)return;
+            Task uncovering=Task.FromResult(0);
+            player.Notify=ev=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)async delegate{
+                if(compatibleVideo!=player||compatibleSession!=session||closing)return;
+                // A film of a few frames may be over before it is seen: the end waits its turn.
+                if(ev=="shown")await (uncovering=OnScreen(player));
+                else if(ev=="ended"||ev=="closed")await uncovering;
+                if(compatibleVideo!=player||compatibleSession!=session||closing)return;
                 if(ev=="shown")ShowPicture(player);
                 Post(new{action="compatible-video-state",session=session,@event=ev,time=player.Position,duration=player.Duration,volume=player.Volume,paused=player.Paused,message=player.Failure});
                 // After a natural end the last picture stays until the page opens the next video or closes.
                 if(ev=="closed")StopCompatibleVideo();
             });}catch(InvalidOperationException){}};
             player.Input=(type,value)=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{
-                if(compatibleVideo!=player||closing)return;
+                if(compatibleVideo!=player||compatibleSession!=session||closing)return;
                 if(type=="mouse"){PictureInput(value);return;}
                 Post(new{action="compatible-video-input",session=session,type=type,value=value});
             });}catch(InvalidOperationException){}};
             ApplySurface();
             if(prepared){
-                // It may still be connecting; commands sent before that would be lost.
-                if(player.Ready!=null)await player.Ready;
-                if(closing||compatibleVideo!=player)return;
-                if(player.Exited)throw new IOException(player.Failure??"相容播放核心已中斷，請再開啟一次。");
+                // First of all, so that whatever the user does from now on comes after it.
                 player.Release(start,volume,speed);
+                // It may still be connecting or being told what to open.
+                if(player.Ready!=null)await player.Ready;
+                if(closing||compatibleVideo!=player||compatibleSession!=session)return;
+                if(player.Exited)throw new IOException(player.Failure??"相容播放核心已中斷，請再開啟一次。");
                 player.Notify("started");
                 if(player.FirstFrame)player.Notify("shown");
-            }else await player.Start(EnginePath,source,ControlsFile(),start,volume,speed,testing,player.Surface.Handle.ToInt64(),embedTest,smooth);
-            // Never leave the old picture up if the decoder cannot say when it is ready.
-            var uncover=Task.Delay(5000).ContinueWith(t=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{ShowPicture(player);});}catch(InvalidOperationException){}});
+            }else await player.Load(source,start,volume,speed,smooth);
+            // Never leave the old picture up if the decoder cannot say when it is ready. A disk that was
+            // asleep takes ten seconds, and until then there is nothing to show but black.
+            var uncover=Task.Delay(15000).ContinueWith(t=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{if(compatibleSession==session)ShowPicture(player);});}catch(InvalidOperationException){}});
         }catch(Exception error){
             // Before the new video took over, the page had already let go of the old one: end that too.
             if(!adopted||compatibleSession==session)StopCompatibleVideo();
@@ -769,6 +851,7 @@ internal sealed class PlayerWindow : Form {
         if(!Trusted)return;
         folder=Path.GetFullPath(folder);roots[kind]=folder;selectedFiles.Remove(kind);var handle=environment.CreateWebFileSystemDirectoryHandle(folder,CoreWebView2FileSystemHandlePermission.ReadOnly);
         string key=ComputeRootKey(folder);rootKeys[kind]=key;VerifiedDirCache(kind).Clear();
+        if(kind=="video"){StopWarming();places.Clear();warmed.Clear();disk.Spins=SeekPenalty(folder);}
         if(remember&&!testing){roots[kind]=folder;Program.WriteAtomic(Path.Combine(Program.DataRoot,"library-roots.json"),Program.Json.Serialize(roots));}
         DirectoryScan prior;if(directoryScans.TryGetValue(kind,out prior))prior.Dispose();var scan=new DirectoryScan();directoryScans[kind]=scan;
         scan.PublishJson=json=>{if(closing||IsDisposed)return;try{BeginInvoke((Action)delegate{DirectoryScan current;if(closing||!directoryScans.TryGetValue(kind,out current)||current!=scan)return;web.CoreWebView2.PostWebMessageAsJson(json);});}catch(InvalidOperationException){}};
@@ -817,7 +900,7 @@ internal sealed class PlayerWindow : Form {
             }else if(!message.ContainsKey("confirmed")||!(message["confirmed"] is bool)||!(bool)message["confirmed"])throw new IOException("刪除尚未確認。");
             if(action!="archive-item"&&directory&&archiveRoot!=null&&MediaFileActions.Within(archiveRoot,source))throw new IOException("封存資料夾在這個項目裡面，刪除會連封存內容一起移走。請先更改封存資料夾。");
             // mpv holds the file open until its process is gone.
-            StopCompatibleVideo();
+            StopCompatibleVideo(true);
             mutatingSource=source;peekCancel.Cancel();thumbCancel.Cancel();thumbCancel=new System.Threading.CancellationTokenSource();
             int idle=0;while(idle<ThumbSlots&&await thumbSlots.WaitAsync(4000))idle++;
             if(idle>0)thumbSlots.Release(idle);

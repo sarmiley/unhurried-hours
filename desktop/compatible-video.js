@@ -17,6 +17,14 @@ function prepareCompatibleVideo(item){
  const {path,start}=compatibleStart(item);
  nativePost({action:'prepare-compatible-video',kind:'video',path,rootKey:libraries.video.rootKey||'',start,volume:(state.volume??1)*100,speed:state.speed,smooth:Boolean(state.smooth)});
 }
+// While videos can be picked, the host keeps a decoder waiting: opening one then only has to read it.
+let coreAsked=false,coreWantedAt=-Infinity;
+function syncNativeCore(){
+ if(!window.chrome?.webview)return;
+ if(state.kind==='video'&&state.smooth&&state.items.length)coreWantedAt=performance.now();
+ const wanted=performance.now()-coreWantedAt<60000;if(wanted===coreAsked)return;
+ coreAsked=wanted;nativePost({action:'ready-compatible-video',wanted});
+}
 function compatibleStart(item){
  const path=item.path||item.name,saved=state.progress[item.id]||{};
  let start=saved.ended?0:saved.time||0;

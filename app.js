@@ -123,10 +123,12 @@ function placeVideo(element){
 // Shortly after playback starts, prepare the neighbour in the direction of travel.
 function scheduleVideoAhead(){
  clearTimeout(videoAheadTimer);
+ // The decoder that has just been left opens the next one: that costs next to nothing, so it need not
+ // wait for whoever goes from one to the next to settle down.
  videoAheadTimer=setTimeout(async()=>{
   const current=state.current,next=current?.type==='video'?neighbourItem(bookDirection)||neighbourItem(-bookDirection):null;
   if(!next||next.demo)return;
-  if(MPV_ONLY_RE.test(next.path||next.name||next.title)||smoothRoute(next)){dropNextVideo();window.prepareCompatibleVideo?.(next);return}
+  if(MPV_ONLY_RE.test(next.path||next.name||next.title)||smoothRoute(next)){dropNextVideo();window.prepareCompatibleVideo?.(next);warmNeighbours(current);return}
   if(ownNextVideo?.item.id===next.id)return;
   dropNextVideo();
   try{
@@ -136,7 +138,13 @@ function scheduleVideoAhead(){
    element.addEventListener('loadedmetadata',()=>{const old=state.progress[next.id]?.time||0;if(old>0&&old<element.duration-3)element.currentTime=old},{once:true});
    element.src=rememberBlob(next,file);ownNextVideo={item:next,element};
   }catch{}
- },700);
+ },nativeSession()?120:700);
+}
+// The two after that, and the one before, are at least in memory.
+function warmNeighbours(current){
+ const cat=libraries.video,list=viewingList('video'),at=list.findIndex(item=>item.id===current.id),way=bookDirection<0?-1:1;
+ if(!window.nativeWarmVideos||at<0||!cat.rootKey||cat.rotational===false||cat.mutating)return;
+ nativeWarmVideos([list[at+2*way],list[at+3*way],list[at-way]].filter(item=>item&&!item.demo).map((item,i)=>openingOf([item,i+1])),cat.rootKey);
 }
 function syncVolume(){const native=nativeSession(),muted=native?native.muted||state.volume===0:Boolean(video?.muted)||video?.volume===0,n=Math.round((video?.volume??state.volume??1)*100);$('videoVolume').value=n;$('volumeLabel').textContent=muted?'靜音':n+'%';$('muteButton').setAttribute('aria-label',muted?'恢復聲音':'靜音');$('muteButton').setAttribute('aria-pressed',muted);if(lastMutedIcon!==muted){lastMutedIcon=muted;$('muteButton').innerHTML='<svg class="i speaker-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"/>'+(muted?'<path d="m16 9 5 6m0-6-5 6"/>':'<path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>')+'</svg>'}}
 $('videoVolume').oninput=e=>{state.volume=Number(e.target.value)/100;if(video){video.volume=state.volume;video.muted=false}const native=nativeSession();if(native){native.muted=false;nativeCommand('volume',state.volume*100)}syncVolume();schedulePersist()};
@@ -343,16 +351,22 @@ function prepareOpening(target,hovering){
 }
 document.addEventListener('pointerdown',e=>{if(e.button===0&&!e.ctrlKey&&!e.shiftKey)prepareOpening(e.target)},{passive:true});
 // Resting on a cover for a moment usually means it is about to be opened.
-let restCard=null,restTimer=0,shelfScrolledAt=-Infinity;
+let restCard=null,restTimer=0,shelfScrolledAt=-Infinity,shelfScrollY=0,scrollSense=1,pointerAt=null;
 function leaveCard(){clearTimeout(restTimer);restCard=null}
 document.documentElement.addEventListener('pointerleave',leaveCard);window.addEventListener('blur',leaveCard);document.addEventListener('visibilitychange',leaveCard);
-window.addEventListener('scroll',()=>{shelfScrolledAt=performance.now();clearTimeout(restTimer);restCard=null},{passive:true});
+window.addEventListener('scroll',()=>{
+ shelfScrolledAt=performance.now();clearTimeout(restTimer);restCard=null;
+ if(scrollY!==shelfScrollY)scrollSense=scrollY>shelfScrollY?1:-1;shelfScrollY=scrollY;
+ focusCovers();warmOpenings();
+},{passive:true});
 document.addEventListener('pointermove',e=>{
+ if(e.pointerType==='mouse')pointerAt={x:e.clientX,y:e.clientY};
  if(e.pointerType!=='mouse'||e.buttons||performance.now()-shelfScrolledAt<200)return;
- const card=$('viewer').hidden?e.target.closest?.('#grid [data-open],#resumeGrid [data-open]'):null;
+ const card=$('viewer').hidden?e.target.closest?.('#grid [data-open],#resumeGrid [data-open],#flowResumeRow [data-open]'):null;
  if(card===restCard)return;
  clearTimeout(restTimer);restCard=card;
- if(card)restTimer=setTimeout(()=>{if(restCard===card&&card.isConnected)prepareOpening(card,true)},160);
+ if(card)warmOpenings(30);
+ if(card)restTimer=setTimeout(()=>{if(restCard===card&&card.isConnected)prepareOpening(card,true)},90);
 },{passive:true});
 document.querySelectorAll('dialog').forEach(dialog=>dialog.addEventListener('close',showChrome));
 pressables();demo();

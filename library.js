@@ -149,34 +149,99 @@ function hydrateMedia(root=document){
  });
  pumpMedia();
 }
-async function withThumbCaptureSlot(fn){
- while(thumbCaptureBusy>=ioSlots(2,4,'video'))await new Promise(resolve=>thumbCaptureWaiters.push(resolve));
+async function withThumbCaptureSlot(fn,item){
+ while(thumbCaptureBusy>=ioSlots(2,4,'video'))await new Promise(resolve=>thumbCaptureWaiters.push({resolve,item}));
  thumbCaptureBusy++;thumbWorking=true;
- try{return await fn()}finally{thumbCaptureBusy--;thumbWorking=thumbCaptureBusy>0;const next=thumbCaptureWaiters.shift();if(next)next()}
+ try{return await fn()}finally{
+  thumbCaptureBusy--;thumbWorking=thumbCaptureBusy>0;
+  // Those that are still being looked at go before those that have scrolled by.
+  const seen=new Set();for(const job of mediaFlying)if(!job.gone&&job.img.isConnected)seen.add(job.page);
+  thumbCaptureWaiters.splice(Math.max(0,thumbCaptureWaiters.findIndex(one=>seen.has(one.item))),1)[0]?.resolve();
+ }
 }
+// Covers already asked for. When the shelf moves on, those on screen now overtake the others, and those
+// that have gone by are still made, but last and without holding up anything else.
+const mediaFlying=new Set(),FOCUS_STILL=800;let focusTimer=0,focusStill=0,focusSent='';
+const mediaBusy=()=>{let n=mediaWorking;for(const job of mediaFlying)if(job.gone||!job.img.isConnected)n--;return n};
+function focusCovers(){
+ if(focusTimer||!window.nativeVideoFocus||!mediaFlying.size)return;
+ focusTimer=setTimeout(()=>{
+  focusTimer=0;const ranks=new Map(),tall=innerHeight,still=performance.now()-shelfScrolledAt,moving=still<FOCUS_STILL;let freed=false;
+  for(const job of mediaFlying){
+   const box=job.img.isConnected&&job.img.getBoundingClientRect(),shown=box&&box.height&&box.bottom>0&&box.top<tall;
+   // How far it is from the edge it comes in at, in screens. On the move, what has just come in or is about
+   // to stays in view the longest, so it is worth more than what is leaving.
+   const deep=!box||!box.height?9:scrollSense>0?(tall-(box.top+box.bottom)/2)/tall:(box.top+box.bottom)/2/tall;
+   const rank=moving?deep>-.5&&deep<.55?0:shown||deep>-1.5&&deep<0?1:3:shown?0:deep>-1.5&&deep<0?1:3;
+   freed||=rank===3&&!job.gone;job.gone=rank===3;
+   if(!(ranks.get(job.page)<=rank))ranks.set(job.page,rank);
+  }
+  const key=[...ranks].map(([page,rank])=>rank+page.id).join('|');
+  if(key!==focusSent){focusSent=key;nativeVideoFocus(ranks)}
+  if(freed)pumpMedia();
+  // Once it stands still, everything on screen counts the same again. Not at once: going through a shelf
+  // is a series of short stops.
+  clearTimeout(focusStill);if(moving)focusStill=setTimeout(focusCovers,FOCUS_STILL-still);
+ },100);
+}
+// The opening of every video on screen is read ahead of time, those around the pointer first, then that
+// of the screen that comes next.
+let openingsTimer=0,openingsDue=0,openingsSent='',openingsAt=0,openingsLive=false;
+function warmOpenings(wait=250){
+ const due=performance.now()+wait;if(wait<250&&openingsTimer&&openingsDue<=due)return;
+ clearTimeout(openingsTimer);openingsDue=due;openingsTimer=setTimeout(()=>{openingsTimer=0;sendOpenings()},wait);
+}
+function sendOpenings(){
+ const cat=libraries.video;
+ // Whatever was asked for ends by itself when a video is opened; anything else that takes the shelf away says so.
+ if(!window.nativeWarmVideos||state.current)return;
+ if(state.kind!=='video'||document.hidden||cat.mutating||!cat.rootKey||cat.rotational===false||!state.smooth){openingsSent='';dropOpenings();return}
+ const seen=new Map(),next=new Map(),tall=innerHeight,at=pointerAt||{x:0,y:0};
+ for(const card of document.querySelectorAll('#resumeGrid [data-open],#flowResumeRow [data-open],#grid [data-open]')){
+  const box=card.getBoundingClientRect();if(!box.height)continue;
+  const shown=box.bottom>0&&box.top<tall;if(!shown&&!(scrollSense>0?box.top>=tall&&box.top<tall*2:box.bottom<=0&&box.bottom>-tall))continue;
+  const item=findItemById(cat,card.dataset.open);if(!item||item.demo)continue;
+  // How far the pointer has to go; 0 on the card itself.
+  if(shown)seen.set(item.id,[item,Math.hypot(Math.max(box.left-at.x,0,at.x-box.right),Math.max(box.top-at.y,0,at.y-box.bottom))]);
+  else if(next.size<60)next.set(item.id,item);
+ }
+ // While covers are missing, only the one under the pointer is worth holding them up for.
+ const near=mediaQueue.length||mediaBusy()?2:1;
+ const wanted=[...seen.values()].sort((a,b)=>a[1]-b[1]).slice(0,80).map(([item,far],i)=>[item,far?i<9?near:2:0]);
+ for(const [id,item] of next)if(!seen.has(id))wanted.push([item,3]);
+ openingsAt=performance.now();openingsSent=openingsKey();
+ if(!wanted.length){dropOpenings();return}
+ openingsLive=true;nativeWarmVideos(wanted.map(openingOf),cat.rootKey);
+}
+function dropOpenings(){if(openingsLive){openingsLive=false;nativeWarmVideos([],libraries.video.rootKey||'')}}
+document.addEventListener('visibilitychange',()=>warmOpenings(0));
+const openingOf=([item,rank])=>{const {path,start,saved}=compatibleStart(item);return {path,start,share:saved.duration>0?Math.min(1,start/saved.duration):0,rank}};
+const openingsKey=()=>[state.kind,Boolean(state.current),libraries.video.token,shelfRange,Math.round(scrollY/40),innerHeight,innerWidth,state.query,state.sortMode,Boolean(mediaQueue.length||mediaBusy())].join('|');
 function pumpMedia(){
  mediaQueue=mediaQueue.filter(job=>{const keep=job.img.isConnected&&job.page&&!state.current;if(!keep)pendingMedia.delete(job.img);return keep});
  if(activeCatalogue().mutating)return;
  // Videos on screen are read together; how many really run at once is up to the host.
- const slots=state.kind==='video'&&window.nativeVideoCover?16:ioSlots(2,6);
+ const slots=state.kind==='video'&&window.nativeVideoCover?48:ioSlots(2,6);
  if(state.kind==='video')fillLengths();
- if(!mediaQueue.length&&!mediaWorking)armFill();
- if(!mediaQueue.length||mediaWorking>=slots)return;
+ if(!mediaQueue.length&&!mediaBusy())armFill();
+ let free=slots-mediaBusy();
+ if(!mediaQueue.length||free<=0)return;
  // What is on screen now comes first, then whatever is nearest to it.
  const middle=innerHeight/2;
- for(const job of mediaQueue){const box=job.img.getBoundingClientRect(),y=(box.top+box.bottom)/2;job.distance=box.bottom>0&&box.top<innerHeight?-1:Math.abs(y-middle)}
+ // The way the shelf is moving counts for more than what has just gone by.
+ for(const job of mediaQueue){const box=job.img.getBoundingClientRect(),off=(box.top+box.bottom)/2-middle;job.distance=box.bottom>0&&box.top<innerHeight?-1:Math.abs(off)*(off*scrollSense<0?3:1)}
  mediaQueue.sort((a,b)=>a.distance-b.distance);
- while(mediaWorking<slots){
+ for(;free>0;free--){
   const at=mediaQueue.findIndex(job=>job.checked);if(at<0)break;
   const [job]=mediaQueue.splice(at,1);
-  mediaWorking++;
-  const task=job.thumb?loadThumb(job.page,job.cat):job.novel?loadNovelCover(job.page,job.cat):(job.cover?loadComicCover(job.page,job.cat):resolveFile(job.page).then(file=>rememberBlob(job.page,file)));
+  mediaWorking++;if(job.thumb){mediaFlying.add(job);focusCovers()}
+  const task=job.thumb?loadThumb(job.page,job.cat,job.distance===-1?'soon':'near'):job.novel?loadNovelCover(job.page,job.cat):(job.cover?loadComicCover(job.page,job.cat):resolveFile(job.page).then(file=>rememberBlob(job.page,file)));
   task.then(url=>{if(!job.img.isConnected)return;job.img.src=url;if(job.thumb||job.novel)job.img.classList.add('ready')}).catch(error=>{
    if(error.name==='AbortError')return;
    if(job.novel){job.page.coverFailed=true;return}
    if(error.missing){job.img.parentElement?.querySelector('.thumb-status')?.replaceChildren('找不到影片檔');return}
    if(job.thumb){job.page.thumbFailed=true;job.page.thumbError=error.message;job.img.parentElement?.querySelector('.thumb-status')?.replaceChildren('無法擷取預覽')}
-  }).finally(()=>{pendingMedia.delete(job.img);mediaWorking--;pumpMedia()});
+  }).finally(()=>{pendingMedia.delete(job.img);mediaFlying.delete(job);mediaWorking--;pumpMedia()});
  }
 }
 // Further ahead than the queue reaches, fetch only covers that already exist in the
@@ -416,10 +481,13 @@ const thumbJobs=new Map();
 function holdThumbs(cat,ahead){if(state.current&&!ahead||cat.mutating)throw new DOMException('觀看或整理檔案時暫停封面工作','AbortError')}
 // ahead: made by the background pass, which also works while something is open.
 // batched: read together with others, so it must not occupy a slot that a visible cover could use.
+// Loose files are known by name only: after other ones were opened, the same name may be another file.
+function sameFiles(item,kind,token){const cat=libraries[kind];if((item.rootKey||'')!==(cat.rootKey||'')||!item.rootKey&&cat.token!==token)throw new DOMException('已取消封面工作','AbortError')}
 function makeVideoThumb(item,kind,ahead=false,batched=false){
  // A rescan replaces the item objects, so work in progress is shared by key rather than by item.
- const job=item.size==null||item.mtime==null?item:thumbKeyOf(item,item,libraries[kind]);
- if(!thumbJobs.has(job))thumbJobs.set(job,(batched?run=>run():withThumbCaptureSlot)(async()=>{
+ const job=item.size==null||item.mtime==null?item:thumbKeyOf(item,item,libraries[kind]),{token}=libraries[kind];
+ if(!thumbJobs.has(job))thumbJobs.set(job,(batched?run=>run():run=>withThumbCaptureSlot(run,item))(async()=>{
+  sameFiles(item,kind,token);
   holdThumbs(libraries[kind],ahead);
   if(item.size==null||item.mtime==null){const file=await resolveFile(item);item.size=file.size;item.mtime=file.lastModified}
   holdThumbs(libraries[kind],ahead);
@@ -434,28 +502,32 @@ function makeVideoThumb(item,kind,ahead=false,batched=false){
   }catch(error){
    // A file that is not there right now, such as an unplugged disk, says nothing about the video.
    if(error.name!=='AbortError'&&!error.missing&&!controller.signal.aborted){
-    setVideoLength(item,key,0);
+    // The length may still be there to read; only when that has been tried is there none.
+    const unread=Boolean(cat.rootKey)&&batchable(item)&&!lengthTable.has(key)&&!lengthsTried.has(key);if(!unread)setVideoLength(item,key,0);
     // The cover may be fine already: only its length was missing.
     const kept=(await cacheGet('thumbs',key))?.blob;if(kept)return kept;
     await cachePut('thumbs',key,{key,failed:true,...(window.nativeVideoThumb?{v:2}:{}),time:Date.now()});thumbKeysDone?.add(key);
+    item.thumbFailed=true;if(unread)lengthsSettled='';
    }
    throw error;
   }finally{thumbAborts.delete(controller)}
  }).finally(()=>thumbJobs.delete(job)));
  return thumbJobs.get(job);
 }
-async function loadThumb(item,kind){
+async function loadThumb(item,kind,group='soon'){
  if(item.thumbURL)return item.thumbURL;
  if(item.thumbFailed)throw Error(item.thumbError||'此編碼無法擷取封面');
+ const {token}=libraries[kind];
  if(item.size==null||item.mtime==null){const file=await resolveFile(item);item.size=file.size;item.mtime=file.lastModified}
+ sameFiles(item,kind,token);
  const key=thumbKeyOf(item,item,libraries[kind]);await loadLengths();paintVideoLength(item);
- const cached=await cacheGet('thumbs',key);
+ const cached=await cacheGet('thumbs',key);sameFiles(item,kind,token);
  // Loose files are not covered by the background pass, so a missing length is read here.
  if(cached?.blob&&!lengthTable.has(key)&&!libraries[kind].rootKey)makeVideoThumb(item,kind).catch(()=>{});
  if(item.thumbURL)return item.thumbURL;
  // Failures recorded before the bundled decoder could help are worth one more try.
  if(cached?.failed&&(cached.v===2||!window.nativeVideoThumb))throw Error('此編碼無法擷取封面');
- const blob=cached?.blob||await makeVideoThumb(item,kind,false,batchable(item)&&'soon');
+ const blob=cached?.blob||await makeVideoThumb(item,kind,false,batchable(item)&&group);
  if(item.thumbURL)return item.thumbURL;
  const url=URL.createObjectURL(blob);activeURLs.add(url);
  return keepThumb(item,url);
@@ -490,10 +562,10 @@ function fillLengths(){return lengthsJob??=readLengths().finally(()=>{lengthsJob
 async function readLengths(){
  const cat=libraries.video,token=cat.token,mayRun=()=>cat.token===token&&state.current?.type!=='video'&&!cat.mutating&&Boolean(cat.rootKey),stamp=()=>token+'|'+cat.version+'|'+cat.items.length;
  if(lengthsSettled===stamp()||!window.nativeVideoLengths||!mayRun())return;
- await loadLengths();
+ await loadLengths();await loadThumbKeys();
  while(mayRun()){
   const batch=new Set(),now=stamp(),idle=!fillWaits()&&!fillNear;
-  if(state.kind==='video'&&!state.current)for(const card of $('grid').querySelectorAll('[data-card-key]')){const item=findItemById(cat,card.dataset.cardKey);if(lengthWanted(item,cat))batch.add(item)}
+  if(state.kind==='video'&&!state.current)for(const card of $('grid').querySelectorAll('[data-card-key]')){const item=findItemById(cat,card.dataset.cardKey);if(lengthWanted(item,cat)&&thumbKeysDone?.has(thumbKeyOf(item,item,cat)))batch.add(item)}
   if(!batch.size&&idle){
    const own=state.kind==='video',at=state.offset||0;
    for(const list of [own?shelfItems.slice(at):[],own?shelfItems.slice(0,at):[],cat.items]){for(const item of list){if(batch.size>=40)break;if(lengthWanted(item,cat)&&thumbKeysDone?.has(thumbKeyOf(item,item,cat)))batch.add(item)}if(batch.size>=40)break}
@@ -503,7 +575,8 @@ async function readLengths(){
   const whole=await window.nativeVideoLengths([...batch].slice(0,60),rootKey,(item,seconds)=>{
    const key=rootKey===cat.rootKey?thumbKeyOf(item,item,cat):null;if(!key)return;
    // Remembered either way: the table holds a limited number, so a huge library must not go round in circles.
-   lengthsTried.add(key);if(seconds>0)setVideoLength(item,key,seconds);
+   // Neither a picture nor a length to be had: that is settled.
+   lengthsTried.add(key);if(seconds>0||seconds===0&&item.thumbFailed)setVideoLength(item,key,seconds);
   });
   if(!whole)return;
  }
@@ -531,7 +604,7 @@ function paintVideoLength(item){
    shelf is open, and works outward from what is on screen. Whatever is being waited for goes first. */
 let fillTimer=0,fillBusy=false,fillStopped='',fillSettled='',fillNear=false,fillHoldUntil=0;
 const FILL_NEAR=200,fillPause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const fillWaits=()=>mediaQueue.length>0||mediaWorking>0||activeCatalogue().loading&&!state.current||Object.values(libraries).some(cat=>cat.mutating)||readerBusy>0||stripLoading>0||performance.now()<fillHoldUntil;
+const fillWaits=()=>mediaQueue.length>0||mediaBusy()>0||activeCatalogue().loading&&!state.current||Object.values(libraries).some(cat=>cat.mutating)||readerBusy>0||stripLoading>0||performance.now()<fillHoldUntil;
 const fillMayRun=cat=>cat.loaded&&!cat.loading&&!cat.mutating&&Boolean(cat.rootKey);
 const fillStamp=cat=>cat.token+'|'+cat.version+'|'+cat.items.length;
 const coverPageOf=item=>item.type==='comic'?item.pages[0]:item;
@@ -569,75 +642,97 @@ async function fillCovers(kind,cat,nearOnly=false){
  // Lengths of videos whose covers exist: after what is near, before what is far.
  const lengthsPending=()=>kind==='video'&&Boolean(window.nativeVideoLengths)&&lengthsSettled!==fillStamp(cat);
  // Twelve failures in a row, in the order they were asked for, mean something is wrong with the disk.
- let taken=0,lastGood=0,bad=[];
- const settle=results=>{
-  for(const [turn,good] of results)if(good)lastGood=Math.max(lastGood,turn);
-  for(const [turn,good] of results)if(good===false)bad.push(turn);
-  bad=bad.filter(turn=>turn>lastGood);if(bad.length>=12)fillStopped=kind+token;
+ let taken=0,settled=0,failures=0;const outcome=new Map(),underway=new Set();
+ const settle=(turn,good)=>{
+  for(outcome.set(turn,good);outcome.has(settled+1);){
+   const one=outcome.get(++settled);outcome.delete(settled);
+   if(one)failures=0;else if(one===false&&++failures>=12)fillStopped=kind+token;
+  }
+ };
+ // Far from the screen the order on the disk decides: the host then reads everything in one sweep.
+ let sweep=null,sweepAt=0,sweepAsked=false;
+ const planSweep=async()=>{
+  sweepAsked=true;const items=[...todo].filter(batchable);
+  if(kind!=='video'||!window.nativeVideoPlaces||cat.rotational===false||items.length<48)return;
+  const places=await nativeVideoPlaces(items,cat.rootKey);
+  if(places?.length===items.length)sweep=items.map((item,at)=>[places[at],item]).sort((a,b)=>a[0]-b[0]).map(pair=>pair[1]);
  };
  const usable=item=>todo.has(item)&&!(playing()&&(later.has(item)||kind==='video'&&!DIRECT_COVER_RE.test(item.path||item.name||'')));
  const next=(fits=usable)=>{
-  const own=state.kind===kind&&shelfItems.length>0,list=own?shelfItems:order,at=own?Math.min(list.length-1,(state.offset||0)+20):0;
+  const own=state.kind===kind&&shelfItems.length>0,list=own?shelfItems:order,at=own?Math.min(list.length-1,(state.offset||0)+20):0,sense=own&&scrollSense<0?-1:1;
+  // Three in the direction the shelf is moving for every one behind.
+  for(let d=0;d<=FILL_NEAR;d++){
+   const ahead=list[at+sense*d],behind=d&&d%3===0?list[at-sense*d/3]:null;
+   if(fits(ahead))return {item:ahead,far:false};
+   if(behind&&fits(behind))return {item:behind,far:false};
+  }
+  while(sweep&&sweepAt<sweep.length){const item=sweep[sweepAt];if(fits(item))return {item,far:true};sweepAt++}
   for(let d=0;d<list.length;d++){
-   if(fits(list[at+d]))return {item:list[at+d],far:d>FILL_NEAR};
-   if(d&&fits(list[at-d]))return {item:list[at-d],far:d>FILL_NEAR};
+   if(fits(list[at+d]))return {item:list[at+d],far:true};
+   if(d&&fits(list[at-d]))return {item:list[at-d],far:true};
    if(at+d>=list.length&&at-d<0)break;
   }
   for(const item of todo)if(fits(item))return {item,far:true};
   return null;
  };
+ const odd=kind==='video'?order.filter(item=>todo.has(item)&&!batchable(item)):[];
+ const oddOne=()=>{while(odd.length){const item=odd.shift();if(usable(item))return {item,far:true}}return null};
  const store=(item,blob)=>{if(!item.thumbURL&&findItemById(cat,item.id)===item){const url=URL.createObjectURL(blob);activeURLs.add(url);keepThumb(item,url)}};
- const together=async first=>{
-  const batch=[];
-  for(let pick={item:first};pick&&batch.length<24;pick=next(item=>usable(item)&&batchable(item))){
-   const {item}=pick;todo.delete(item);
-   if(findItemById(cat,item.id)!==item||!coverMissing(item,cat))continue;
-   batch.push([++taken,item]);
-  }
-  settle(await Promise.all(batch.map(async([turn,item])=>{
-   try{store(item,await makeVideoThumb(item,kind,true,true));return [turn,true]}
-   catch(error){
-    if(error.name!=='AbortError')return [turn,false];
-    if(error.later)later.add(item);todo.add(item);await fillPause(200);return [turn];
-   }
-  })));
+ // A steady supply: reading, decoding and storing overlap, and the host always has enough to choose from.
+ const flying=new Set();
+ const launch=(item,far)=>{
+  const turn=++taken;todo.delete(item);underway.add(item);
+  const job=makeVideoThumb(item,kind,true,far||'near').then(blob=>{store(item,blob);settle(turn,true)},async error=>{
+   if(error.name!=='AbortError'){settle(turn,false);return}
+   settle(turn);if(error.later)later.add(item);todo.add(item);await fillPause(200);
+  }).finally(()=>{flying.delete(job);underway.delete(item)});
+  flying.add(job);
  };
  const work=async lane=>{
-  while((todo.size||lengthsPending())&&alive()){
+  while((todo.size||flying.size||lengthsPending())&&alive()){
    if(fillWaits()){await fillPause(60);continue}
-   const pick=next();if(nearOnly&&pick?.far)return;
+   // What only the bundled decoder can do takes long, but little of it is the disk: next to the others.
+   const pick=lane&&kind==='video'&&!state.current&&odd.length?oddOne():next();if(nearOnly&&pick?.far)return;
    // Something is open: one at a time, and next to a playing video only now and then.
    if(lane&&state.current&&pick){await fillPause(500);continue}
    if((!pick||pick.far)&&!playing()&&lengthsPending()){
     fillNear=false;await fillLengths();
     // Where the header did not tell, the whole cover is made again.
-    for(const item of cat.items)if(coverMissing(item,cat))todo.add(item);
+    for(const item of cat.items)if(!underway.has(item)&&coverMissing(item,cat))todo.add(item);
     if(lengthsPending())await fillPause(300);
     continue;
    }
+   if(!pick&&flying.size){await Promise.race(flying);continue}
    if(!pick){if(!playing())return;await fillPause(1500);continue}
    if(kind==='video'){
     fillNear=!pick.far;
    }
-   if(kind==='video'&&!state.current&&batchable(pick.item)){if(!lane)await together(pick.item);else await fillPause(200);continue}
+   if(kind==='video'&&!state.current&&batchable(pick.item)){
+    if(lane){await fillPause(200);continue}
+    if(pick.far&&!sweepAsked){await planSweep();continue}
+    if(flying.size>=(pick.far?64:32)){await Promise.race(flying);continue}
+    if(findItemById(cat,pick.item.id)!==pick.item||!coverMissing(pick.item,cat))todo.delete(pick.item);else launch(pick.item,pick.far);
+    continue;
+   }
    const {item}=pick;todo.delete(item);
    if(findItemById(cat,item.id)!==item||!coverMissing(item,cat))continue;
-   const turn=++taken;
+   const turn=++taken;underway.add(item);
    try{
     if(kind==='comic'){
      const page=item.pages[0];await loadComicCover(page,kind,true);
     }else{
      store(item,await makeVideoThumb(item,kind,true));
     }
-    settle([[turn,true]]);
+    settle(turn,true);
    }catch(error){
-    if(error.name==='AbortError'){if(error.later)later.add(item);todo.add(item);await fillPause(200)}
-    else if(kind==='video')settle([[turn,false]]);
-   }
+    if(error.name==='AbortError'){settle(turn);if(error.later)later.add(item);todo.add(item);await fillPause(200)}
+    else settle(turn,kind==='video'?false:undefined);
+   }finally{underway.delete(item)}
    if(playing())await fillPause(1500);
   }
  };
  await Promise.all(Array.from({length:ioSlots(2,4,kind)},(_,lane)=>work(lane)));
+ await Promise.all(flying);
  if(nearOnly&&alive())return true;
  if(!alive()||todo.size||lengthsPending())return fillStopped===kind+token;
  fillSettled=fillSettled.split(';').filter(part=>part&&!part.startsWith(kind)).concat(kind+stamp).join(';')+';';
@@ -650,8 +745,12 @@ function lookAhead(){
  if(window.chrome?.webview&&!cat.loaded&&cat.askedAt===undefined&&(!shown.loading||state.current)&&!mediaQueue.length&&!mediaWorking&&(shown.loaded||performance.now()>4000)){
   cat.askedAt=performance.now();chrome.webview.postMessage({action:'restore-library',kind:'video'});
  }
- armFill();
+ armFill();window.syncNativeCore?.();
+ // Whatever else changed the shelf, and coming back to it after a while.
+ if(performance.now()-shelfScrolledAt>400&&(openingsSent!==openingsKey()||shelfTouched-openingsAt>240000))sendOpenings();
 }
+let shelfTouched=0;
+document.addEventListener('pointermove',()=>{shelfTouched=performance.now()},{passive:true});
 setInterval(lookAhead,1000);
 function captureFrame(file,signal){return new Promise((resolve,reject)=>{let settled=false,element=document.createElement('video'),url=URL.createObjectURL(file),timer;const finish=(error,blob)=>{if(settled)return;settled=true;const seconds=element.duration;clearTimeout(timer);signal.removeEventListener('abort',abort);element.pause();element.removeAttribute('src');element.load();URL.revokeObjectURL(url);error?reject(error):resolve({blob,seconds})};const abort=()=>finish(new DOMException('已取消封面工作','AbortError'));signal.addEventListener('abort',abort,{once:true});element.preload='metadata';element.muted=true;element.playsInline=true;element.onloadedmetadata=()=>{element.currentTime=Math.min(5,Math.max(.05,(element.duration||1)*.05))};element.onseeked=()=>{try{let canvas=document.createElement('canvas');canvas.width=360;canvas.height=Math.min(720,Math.max(1,Math.round(360*element.videoHeight/element.videoWidth)));let ctx=canvas.getContext('2d');ctx.drawImage(element,0,0,canvas.width,canvas.height);canvas.toBlob(blob=>blob?finish(null,blob):finish(Error('無法擷取封面')),'image/jpeg',.72)}catch(error){finish(error)}};element.onerror=()=>finish(Error('此編碼無法擷取封面'));timer=setTimeout(()=>finish(Error('封面讀取逾時')),12000);element.src=url;});}
 function syncCatalogue(){const cat=activeCatalogue();state.items=cat.items;state.demo=cat.demo;state.loading=cat.loading;state.rootKey=cat.rootKey;$('rootName').textContent=cat.rootName;$('rootName').title=cat.rootPath||cat.rootName;$('stopScan').hidden=!cat.loading;if(cat.status){$('status').hidden=false;$('status').textContent=cat.status;$('status').classList.toggle('error',Boolean(cat.error))}else $('status').hidden=true;}

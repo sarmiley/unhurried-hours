@@ -80,7 +80,7 @@ async function performMediaAction(action){
   if(state.kind===item.type){syncCatalogue();state.offset=Math.max(0,Math.min(state.offset,Math.floor(Math.max(0,cat.items.length-1)/80)*80));if($('viewer').hidden)render();else{shelfDirty=true;if($('drawer').classList.contains('open'))renderFolders();else foldersDirty=true}}
   persist();$('mediaActions').close();announce(cat.status);
  }catch(error){if(resumeAfterArchive&&state.kind===item.type){openItem(item.id);resumeAfterArchive=null}$('mediaActionStatus').textContent=error.message;announce(error.message)}
- finally{mediaActionBusy=false;cat.mutating=false;cat.waiters.splice(0).forEach(resolve=>resolve());document.querySelectorAll('#mediaActions button').forEach(button=>button.disabled=false);pumpMedia()}
+ finally{mediaActionBusy=false;cat.mutating=false;cat.waiters.splice(0).forEach(resolve=>resolve());document.querySelectorAll('#mediaActions button').forEach(button=>button.disabled=false);hydrateMedia()}
  if(resumeAfterArchive)continueAfterArchive(resumeAfterArchive);
 }
 document.addEventListener('contextmenu',event=>{const card=event.target.closest('[data-open]');if(!card)return;const item=findItemById(activeCatalogue(),card.dataset.open);if(item){event.preventDefault();manageMedia(item)}});

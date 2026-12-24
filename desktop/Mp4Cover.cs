@@ -14,10 +14,22 @@ internal sealed class Mp4Cover {
     internal int Width,Height;
     const int MaxIndex=64<<20,MaxKey=16<<20,MaxTop=64,PartWindow=16<<20;
     struct Box{internal string Type;internal long Start,Body,End;}
+    // The index of a film, read piece by piece as it is looked at: that of a long one is many megabytes,
+    // nearly all of it about other moments.
+    sealed class Sheet{
+        const int Shift=17,Mask=(1<<Shift)-1;
+        readonly byte[] whole;readonly byte[][] parts;readonly FileStream file;readonly long origin;readonly CancellationToken cancel;
+        internal readonly int Length;
+        internal Sheet(byte[] whole){this.whole=whole;Length=whole.Length;}
+        internal Sheet(FileStream file,long origin,int length,CancellationToken cancel){this.file=file;this.origin=origin;this.cancel=cancel;Length=length;parts=new byte[(length>>Shift)+1][];}
+        internal byte this[long at]{get{return whole!=null?whole[at]:(parts[at>>Shift]??Read((int)(at>>Shift)))[at&Mask];}}
+        byte[] Read(int part){long at=(long)part<<Shift;return parts[part]=Bytes(file,origin+at,(int)Math.Min(1<<Shift,Length-at),cancel);}
+    }
     sealed class Unreadable:Exception{}
 
     internal static bool Supports(string file){string e=Path.GetExtension(file).ToLowerInvariant();return e==".mp4"||e==".m4v"||e==".mov";}
-    static FileStream Open(string file){return new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,4096);}
+    // Windows would read on past the end of every piece; on a spinning disk that costs a quarter of the time.
+    static FileStream Open(string file){return new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete,4096,FileOptions.RandomAccess);}
     static bool Broken(Exception e){return e is Unreadable||e is IndexOutOfRangeException||e is OverflowException||e is ArgumentException||e is DivideByZeroException;}
 
     // 0 when the file does not say, or when what it says cannot be trusted.
@@ -25,15 +37,14 @@ internal sealed class Mp4Cover {
         if(!Supports(file))return 0;
         try{using(var s=Open(file)){
             Box index;if(!FindIndex(s,cancel,out index))return 0;
-            // One read covers everything needed: recordings written in parts have a tiny index, so an
-            // index that does not fit here belongs to an ordinary file and starts with its length.
-            byte[] b=Bytes(s,index.Body,(int)Math.Min(65536,index.End-index.Body),cancel);Box found;
-            if(index.End-index.Body<=65536&&Child(b,new Box{Body=0,End=b.Length},"mvex",out found)){Parts parts=FindParts(b);return parts==null?0:parts.Length(s,index.End,cancel);}
+            // Recordings written in parts have a tiny index, so a large one belongs to an ordinary file
+            // and starts with its length.
+            var b=new Sheet(s,index.Body,(int)Math.Min(MaxIndex,index.End-index.Body),cancel);Box found;
+            if(b.Length<=65536&&Child(b,new Box{Body=0,End=b.Length},"mvex",out found)){Parts parts=FindParts(b);return parts==null?0:parts.Length(s,index.End,cancel);}
             double seconds=Name(b,4)=="mvhd"?MovieSeconds(b,8):0;
             // The header can count an empty stretch that players skip. The first track gives it away.
-            for(int i=8;i+40<b.Length;i++)if(b[i]=='m'&&b[i+1]=='d'&&b[i+2]=='h'&&b[i+3]=='d'){
+            for(int i=8;i+40<Math.Min(65536,b.Length);i++)if(b[i]=='m'&&b[i+1]=='d'&&b[i+2]=='h'&&b[i+3]=='d'){
                 if(Math.Abs(MovieSeconds(b,i+4)-seconds)<=1||index.End-index.Body>MaxIndex)break;
-                if(b.Length<index.End-index.Body)b=Bytes(s,index.Body,(int)(index.End-index.Body),cancel);
                 return PlayedSeconds(b,seconds);
             }
             return seconds;
@@ -58,10 +69,12 @@ internal sealed class Mp4Cover {
         if(!Supports(file))return null;
         try{using(var s=Open(file)){
             Box index;if(!FindIndex(s,cancel,out index)||index.End-index.Start>MaxIndex)return null;
-            byte[] b=Bytes(s,index.Body,(int)(index.End-index.Body),cancel);
+            var b=new Sheet(s,index.Body,(int)(index.End-index.Body),cancel);
             Box all=new Box{Body=0,End=b.Length},found;
             var cover=new Mp4Cover();
-            if(Child(b,all,"mvex",out found)){
+            // Only a small index can belong to a recording written in parts; in a large one the search
+            // alone would go past everything.
+            if(b.Length<=1<<20&&Child(b,all,"mvex",out found)){
                 Parts parts=FindParts(b);
                 return parts!=null&&cover.Dimensions(b,parts.Track,parts.Entry)&&(cover.Seconds=parts.Length(s,index.End,cancel))>0&&parts.Picture(s,cover,cancel)?cover:null;
             }
@@ -84,14 +97,76 @@ internal sealed class Mp4Cover {
         try{using(var s=Open(file)){
             Box index;long at=0;int parts=0;
             if(!FindIndex(s,cancel,out index))return false;
-            for(at=index.Body;at+8<=index.End;){Box box=Header(s,at,index.End);if(box.Type=="mvex")return false;at=box.End;}
+            for(at=index.Body;at+8<=index.End;){if(++parts>200)return false;cancel.ThrowIfCancellationRequested();Box box=Header(s,at,index.End);if(box.Type=="mvex")return false;at=box.End;}
+            parts=0;
             at=index.End;
             for(int i=0;i<8&&at+8<=s.Length;i++){Box box=Header(s,at,s.Length);if(box.Type=="moof")return false;if(box.Type=="mdat"&&++parts>=3)return true;at=box.End;cancel.ThrowIfCancellationRequested();}
             return false;
         }}catch(OperationCanceledException){return false;}catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}catch(Exception e){if(Broken(e))return false;throw;}
     }
 
-    bool Picture(FileStream s,byte[] b,Box track,Box media,CancellationToken cancel){
+    // Reads what a player asks for when it opens the file at this moment, so that by then it comes from
+    // memory: the start of the file, its index wherever that lies, and the first seconds of film.
+    // share: how far into the file that moment lies, for files whose index is not understood here.
+    internal static void Warm(string file,double seconds,double share,Action breathe,CancellationToken cancel){
+        const int Film=4<<20,Sound=512<<10;
+        using(var s=Open(file)){
+            if(Supports(file))try{
+                Skim(s,0,64<<10,breathe,cancel);
+                Box index;if(!FindIndex(s,cancel,out index)||index.End-index.Start>MaxIndex)return;
+                var b=new Sheet(Bytes(s,index.Body,(int)(index.End-index.Body),cancel));breathe();
+                long read=0,left=12<<20;var places=FilmAt(b,seconds<.5?0:seconds);
+                // Written in parts, or cut into them: the film is not where a table says, so take what comes first.
+                if(places.Count==0)places.Add(new Spot{Offset=index.Start<Film?index.End:0,Size=Film});
+                foreach(Spot place in places){
+                    long to=place.Offset+(place.Size>0?Film:Sound),from=Math.Max(read,place.Offset);
+                    if(from<to){long some=Math.Min(left,to-from);left-=some;Skim(s,from,some,breathe,cancel);}read=Math.Max(read,to);
+                }
+                return;
+            }catch(Exception e){if(!Broken(e))throw;}
+            Skim(s,0,Film,breathe,cancel);
+            Skim(s,Math.Max(0,s.Length-(1<<20)),1<<20,breathe,cancel);
+            if(seconds>.5&&share>0&&share<1)Skim(s,Math.Max(0,(long)(s.Length*share)-(1<<20)),Film,breathe,cancel);
+        }
+    }
+    [ThreadStatic] static byte[] scrap;
+    static void Skim(FileStream s,long at,long count,Action breathe,CancellationToken cancel){
+        if(scrap==null)scrap=new byte[1<<20];
+        for(s.Position=at;count>0;){cancel.ThrowIfCancellationRequested();int n=s.Read(scrap,0,(int)Math.Min(scrap.Length,count));if(n<=0)return;count-=n;breathe();}
+    }
+    // Where the picture and the sound for this moment lie, in the order they are stored. Size 0: sound.
+    static List<Spot> FilmAt(Sheet b,double seconds){
+        var places=new List<Spot>();Box all=new Box{Body=0,End=b.Length},media,handler,info,table,times,chunks,sizes,offsets,sync;
+        foreach(Box track in Children(b,all)){
+            if(track.Type!="trak"||!Child(b,track,"mdia",out media)||!Child(b,media,"hdlr",out handler)||!Child(b,media,"mdhd",out times))continue;
+            string kind=Name(b,handler.Body+8);if(kind!="vide"&&kind!="soun")continue;
+            double rate=U32(b,(int)times.Body+(b[times.Body]==1?20:12));bool wide=false;
+            if(!Child(b,media,"minf",out info)||!Child(b,info,"stbl",out table)||!Child(b,table,"stts",out times)||!Child(b,table,"stsc",out chunks)||!Child(b,table,"stsz",out sizes))continue;
+            if(!Child(b,table,"stco",out offsets)){if(!Child(b,table,"co64",out offsets))continue;wide=true;}
+            long total=U32(b,(int)sizes.Body+8);if(total<1)continue;
+            long sample=FrameAt(b,times,(long)(seconds*rate),total),offset;int size;
+            if(kind=="vide"&&Child(b,table,"stss",out sync)){long keys=Count(b,sync,4);if(keys<1)continue;sample=(long)U32(b,(int)(sync.Body+8+KeyBefore(b,sync,keys,sample)*4))-1;}
+            if(sample>=0&&sample<total&&Locate(b,sample,total,chunks,sizes,offsets,wide,out offset,out size))places.Add(new Spot{Offset=offset,Size=kind=="vide"?Math.Max(1,size):0});
+        }
+        places.Sort((x,y)=>x.Offset.CompareTo(y.Offset));return places;
+    }
+    // The frame shown at a moment, by the track's own clock.
+    static long FrameAt(Sheet b,Box times,long wanted,long total){
+        long frame=0,clock=0,runs=Count(b,times,8);
+        for(long i=0;i<runs;i++){
+            int o=(int)(times.Body+8+i*8);long n=U32(b,o),step=U32(b,o+4);
+            if(step>0&&clock+n*step>wanted){frame+=(wanted-clock)/step;break;}
+            clock+=n*step;frame+=n;
+        }
+        return Math.Max(0,Math.Min(total-1,frame));
+    }
+    // Which key frame is the last one up to this frame.
+    static long KeyBefore(Sheet b,Box sync,long keys,long frame){
+        long low=0,high=keys-1;while(low<high){long mid=(low+high+1)/2;if(U32(b,(int)(sync.Body+8+mid*4))-1<=frame)low=mid;else high=mid-1;}
+        return low;
+    }
+
+    bool Picture(FileStream s,Sheet b,Box track,Box media,CancellationToken cancel){
         Box info,table,entry,times,chunks,sizes,offsets,sync;
         if(!Child(b,media,"minf",out info)||!Child(b,info,"stbl",out table)||!Child(b,table,"stsd",out entry)||!Child(b,media,"mdhd",out times))return false;
         int scale=(int)times.Body+(b[times.Body]==1?20:12);double rate=U32(b,scale);if(rate<=0)return false;
@@ -99,21 +174,9 @@ internal sealed class Mp4Cover {
         if(!Child(b,table,"stts",out times)||!Child(b,table,"stsc",out chunks)||!Child(b,table,"stsz",out sizes))return false;
         bool wide=false;if(!Child(b,table,"stco",out offsets)){if(!Child(b,table,"co64",out offsets))return false;wide=true;}
 
-        long total=U32(b,(int)sizes.Body+8),wanted=(long)(Seconds*.05*rate),frame=0,clock=0;
-        if(total<1)return false;
-        long runs=Count(b,times,8);
-        for(long i=0;i<runs;i++){
-            int o=(int)(times.Body+8+i*8);long n=U32(b,o),step=U32(b,o+4);
-            if(step>0&&clock+n*step>wanted){frame+=(wanted-clock)/step;break;}
-            clock+=n*step;frame+=n;
-        }
-        frame=Math.Max(0,Math.Min(total-1,frame));
-        long keys=0,at=0;bool every=!Child(b,table,"stss",out sync);
-        if(!every){
-            keys=Count(b,sync,4);if(keys<1)return false;
-            long low=0,high=keys-1;while(low<high){long mid=(low+high+1)/2;if(U32(b,(int)(sync.Body+8+mid*4))-1<=frame)low=mid;else high=mid-1;}
-            at=low;
-        }
+        long total=U32(b,(int)sizes.Body+8);if(total<1)return false;
+        long frame=FrameAt(b,times,(long)(Seconds*.05*rate),total),keys=0,at=0;bool every=!Child(b,table,"stss",out sync);
+        if(!every){keys=Count(b,sync,4);if(keys<1)return false;at=KeyBefore(b,sync,keys,frame);}
         // Some files list frames that cannot be decoded on their own; a neighbour usually can.
         foreach(int move in new[]{0,1,-1}){
             cancel.ThrowIfCancellationRequested();
@@ -127,7 +190,7 @@ internal sealed class Mp4Cover {
         return spots.Count>0;
     }
     // What the picture is and how large it is shown.
-    bool Dimensions(byte[] b,Box track,Box entry){
+    bool Dimensions(Sheet b,Box track,Box entry){
         Box head;if(!Child(b,track,"tkhd",out head))return false;
         // Turned or mirrored pictures are left to the decoder that already handles them.
         int matrix=(int)head.Body+(b[head.Body]==1?52:40);
@@ -146,11 +209,11 @@ internal sealed class Mp4Cover {
         internal double Length(FileStream s,long first,CancellationToken cancel){
             // A recording cut out of a running broadcast starts its clock where the broadcast was.
             long begin=0;byte[] a=Bytes(s,first,(int)Math.Min(262144,s.Length-first),cancel);
-            for(int at=0;(at=After(a,at))>=0;at++){long start,ticks,offset;int size;if(Part(a,at,first,out start,out ticks,out offset,out size)){begin=start;break;}}
+            for(int at=0;(at=After(a,at))>=0;at++){long start,ticks,offset;int size;if(Part(new Sheet(a),at,first,out start,out ticks,out offset,out size)){begin=start;break;}}
             long from=Math.Max(0,s.Length-PartWindow);byte[] b=Bytes(s,from,(int)(s.Length-from),cancel);
             for(int at=b.Length-8;(at=Before(b,at))>=0;at--){
                 long start,ticks,offset;int size;
-                if(!Part(b,at,from,out start,out ticks,out offset,out size)||start+ticks<=0)continue;
+                if(!Part(new Sheet(b),at,from,out start,out ticks,out offset,out size)||start+ticks<=0)continue;
                 double seconds=(start+ticks-begin)/(double)Rate;return seconds<360000?seconds:0;
             }
             return 0;
@@ -160,7 +223,7 @@ internal sealed class Mp4Cover {
                 byte[] b=Bytes(s,from,(int)Math.Min(PartWindow,s.Length-from),cancel);
                 for(int at=0,tries=0;tries<4&&(at=After(b,at))>=0;at++){
                     long start,ticks,offset;int size;
-                    if(!Part(b,at,from,out start,out ticks,out offset,out size))continue;
+                    if(!Part(new Sheet(b),at,from,out start,out ticks,out offset,out size))continue;
                     tries++;
                     if(size<16||size>MaxKey||offset<8||offset+size>s.Length)continue;
                     byte[] data=Bytes(s,offset,size,cancel);
@@ -173,7 +236,7 @@ internal sealed class Mp4Cover {
         static int Before(byte[] b,int at){for(;at>=0;at--)if(Named(b,at))return at;return -1;}
         static int After(byte[] b,int at){for(;at+8<=b.Length;at++)if(Named(b,at))return at;return -1;}
         // origin: where the buffer lies in the file. offset: where the first frame of this part lies.
-        bool Part(byte[] b,int at,long origin,out long start,out long ticks,out long offset,out int size){
+        bool Part(Sheet b,int at,long origin,out long start,out long ticks,out long offset,out int size){
             start=ticks=0;offset=-1;size=0;
             try{
                 Box part=Parse(b,at,at,b.Length,Math.Min(16,b.Length-at));
@@ -200,7 +263,7 @@ internal sealed class Mp4Cover {
             return false;
         }
     }
-    static Parts FindParts(byte[] b){
+    static Parts FindParts(Sheet b){
         Box all=new Box{Body=0,End=b.Length},media,handler,info,table,entry,times,extra;
         foreach(Box track in Children(b,all)){
             if(track.Type!="trak"||!Child(b,track,"mdia",out media)||!Child(b,media,"hdlr",out handler)||Name(b,handler.Body+8)!="vide")continue;
@@ -212,7 +275,7 @@ internal sealed class Mp4Cover {
         }
         return null;
     }
-    static bool Locate(byte[] b,long sample,long total,Box chunks,Box sizes,Box offsets,bool wide,out long offset,out int size){
+    static bool Locate(Sheet b,long sample,long total,Box chunks,Box sizes,Box offsets,bool wide,out long offset,out int size){
         offset=0;size=0;long all=Count(b,offsets,wide?8:4),runs=Count(b,chunks,12),left=sample,chunk=-1;
         for(long i=0;i<runs;i++){
             int o=(int)(chunks.Body+8+i*12);long first=U32(b,o),per=U32(b,o+4),next=i+1<runs?U32(b,o+12):all+1;
@@ -228,7 +291,7 @@ internal sealed class Mp4Cover {
         size=(int)length;return true;
     }
     static readonly byte[] Levels={9,10,11,12,13,20,21,22,30,31,32,40,41,42,50,51,52,60,61,62};
-    bool Describe(byte[] b,int at,int end){
+    bool Describe(Sheet b,int at,int end){
         long size=U32(b,at);string type=Name(b,at+4);if(size<86||at+size>end)return false;
         Width=U16(b,at+32);Height=U16(b,at+34);
         Box entry=new Box{Body=at+86,End=at+size},box;
@@ -240,7 +303,7 @@ internal sealed class Mp4Cover {
         }
         if(type=="hvc1"||type=="hev1"){
             if(!Child(b,entry,"hvcC",out box)||box.End-box.Body<23)return false;
-            if(box.End-box.Body>65536)return false;Config=Slice(b,box);uint flags=U32(Config,2),turned=0;for(int i=0;i<32;i++)if((flags>>i&1)!=0)turned|=1u<<(31-i);
+            if(box.End-box.Body>65536)return false;Config=Slice(b,box);uint flags=U32(new Sheet(Config),2),turned=0;for(int i=0;i<32;i++)if((flags>>i&1)!=0)turned|=1u<<(31-i);
             var text=new StringBuilder(type+".");int space=Config[1]>>6;if(space>0)text.Append((char)('A'+space-1));
             text.Append(Config[1]&31).Append('.').Append(turned.ToString("X")).Append('.').Append((Config[1]&32)!=0?'H':'L').Append(Config[12]);
             int last=11;while(last>=6&&Config[last]==0)last--;for(int i=6;i<=last;i++)text.Append('.').Append(Config[i].ToString("X"));
@@ -274,36 +337,37 @@ internal sealed class Mp4Cover {
     static Box Header(FileStream s,long at,long end){
         byte[] h=new byte[16];s.Position=at;int got=0,n;while(got<16&&(n=s.Read(h,got,16-got))>0)got+=n;
         if(got<8)throw new Unreadable();
-        return Parse(h,0,at,end,got);
+        return Parse(new Sheet(h),0,at,end,got);
     }
-    static Box Parse(byte[] b,int o,long at,long end,int have){
+    static Box Parse(Sheet b,int o,long at,long end,int have){
         long size=U32(b,o);int header=8;
         if(size==1){if(have<16)throw new Unreadable();size=U64(b,o+8);header=16;}else if(size==0)size=end-at;
         if(size<header||size>end-at)throw new Unreadable();
         return new Box{Type=Name(b,o+4),Start=at,Body=at+header,End=at+size};
     }
-    static IEnumerable<Box> Children(byte[] b,Box parent){
+    static IEnumerable<Box> Children(Sheet b,Box parent){
         long at=parent.Body;
         while(at+8<=parent.End){Box box=Parse(b,(int)at,at,parent.End,(int)Math.Min(16,parent.End-at));yield return box;at=box.End;}
     }
-    static bool Child(byte[] b,Box parent,string type,out Box found){
+    static bool Child(Sheet b,Box parent,string type,out Box found){
         // QuickTime files may end a list with a lone zero, so stop looking once it is found.
         foreach(Box box in Children(b,parent))if(box.Type==type){found=box;return true;}
         found=new Box();return false;
     }
     // Entries a table claims to have, checked against the room it really has.
-    static long Count(byte[] b,Box table,int each){long n=U32(b,(int)table.Body+4);if(table.Body+8+n*each>table.End)throw new Unreadable();return n;}
+    static long Count(Sheet b,Box table,int each){long n=U32(b,(int)table.Body+4);if(table.Body+8+n*each>table.End)throw new Unreadable();return n;}
     // The longest picture or sound track, when the header disagrees with it.
-    static double PlayedSeconds(byte[] b,double said){
+    static double PlayedSeconds(Sheet b,double said){
         double longest=0;Box all=new Box{Body=0,End=b.Length},media,handler,times;
         foreach(Box track in Children(b,all)){
             if(track.Type!="trak"||!Child(b,track,"mdia",out media)||!Child(b,media,"hdlr",out handler)||!Child(b,media,"mdhd",out times))continue;
             string kind=Name(b,handler.Body+8);if(kind=="vide"||kind=="soun")longest=Math.Max(longest,MovieSeconds(b,(int)times.Body));
+            if(longest>=said-1)return said;
         }
         // Tracks longer than the film were trimmed without rewriting them; then the header is right.
         return longest>0&&longest<said-1?longest:said;
     }
-    static double MovieSeconds(byte[] b,int at){
+    static double MovieSeconds(Sheet b,int at){
         bool wide=b[at]==1;double scale=U32(b,at+(wide?20:12));long length=wide?U64(b,at+24):U32(b,at+16);
         if(scale<=0||length<=0||!wide&&length==0xFFFFFFFFL)return 0;
         double seconds=length/scale;return seconds<360000?seconds:0;
@@ -313,10 +377,11 @@ internal sealed class Mp4Cover {
         while(got<size){cancel.ThrowIfCancellationRequested();int n=s.Read(data,got,Math.Min(1<<20,size-got));if(n<=0)throw new Unreadable();got+=n;}
         return data;
     }
-    static byte[] Slice(byte[] b,Box box){byte[] part=new byte[box.End-box.Body];Array.Copy(b,box.Body,part,0,part.Length);return part;}
-    static string Name(byte[] b,long at){return Encoding.ASCII.GetString(b,(int)at,4);}
+    static byte[] Slice(Sheet b,Box box){byte[] part=new byte[box.End-box.Body];for(int i=0;i<part.Length;i++)part[i]=b[box.Body+i];return part;}
+    static string Name(Sheet b,long at){return new string(new[]{Letter(b[at]),Letter(b[at+1]),Letter(b[at+2]),Letter(b[at+3])});}
+    static char Letter(byte value){return value<128?(char)value:'?';}
     static string Hex(byte value){return value.ToString("X2");}
-    static int U16(byte[] b,int o){return b[o]<<8|b[o+1];}
-    static uint U32(byte[] b,int o){return (uint)b[o]<<24|(uint)b[o+1]<<16|(uint)b[o+2]<<8|b[o+3];}
-    static long U64(byte[] b,int o){ulong n=(ulong)U32(b,o)<<32|U32(b,o+4);return n>Int64.MaxValue?Int64.MaxValue:(long)n;}
+    static int U16(Sheet b,int o){return b[o]<<8|b[o+1];}
+    static uint U32(Sheet b,int o){return (uint)b[o]<<24|(uint)b[o+1]<<16|(uint)b[o+2]<<8|b[o+3];}
+    static long U64(Sheet b,int o){ulong n=(ulong)U32(b,o)<<32|U32(b,o+4);return n>Int64.MaxValue?Int64.MaxValue:(long)n;}
 }
